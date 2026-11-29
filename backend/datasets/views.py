@@ -1,7 +1,8 @@
-"""REST API views with strict ownership filtering, uploads, profiling, Celery tasks, and reports."""
+"""REST API views with auth lifecycle, workspaces, uploads, profiling, Celery jobs, and reports."""
 
 import pandas as pd
 from django.conf import settings
+from django.db import transaction
 from django.http import FileResponse, HttpResponse
 from rest_framework import status, viewsets
 from rest_framework.authtoken.models import Token
@@ -9,20 +10,24 @@ from rest_framework.decorators import action
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
-from src.synthetic_data.profiling import build_sdv_metadata
+from src.synthetic_data.profiling import build_metadata_warnings, build_sdv_metadata
 
-from .models import AuditLog, EvaluationResult, GenerationJob, InstitutionalDataset
+from .models import AuditLog, EvaluationResult, GenerationJob, InstitutionalDataset, Workspace
 from .serializers import (
     AuditLogSerializer,
+    ChangePasswordSerializer,
     EvaluationResultSerializer,
     GenerationJobCreateSerializer,
     GenerationJobSerializer,
     InstitutionalDatasetSerializer,
+    LoginSerializer,
     MetadataConfirmSerializer,
     RegisterSerializer,
     UserProfileSerializer,
+    WorkspaceSerializer,
 )
 from .services import (
     build_experiment_pdf_report,
@@ -42,9 +47,11 @@ class HealthCheckView(APIView):
 
 
 class RegisterView(APIView):
-    """Register a new user and issue an API token."""
+    """Register a new user and issue an API token (rate-limited)."""
 
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
 
     def post(self, request):
         serializer = RegisterSerializer(data=request.data)
@@ -55,6 +62,35 @@ class RegisterView(APIView):
             {"token": token.key, "user": UserProfileSerializer(user).data},
             status=status.HTTP_201_CREATED,
         )
+
+
+class LoginView(APIView):
+    """Authenticate via username or email and return token + profile (rate-limited)."""
+
+    permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
+
+    def post(self, request):
+        serializer = LoginSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = serializer.validated_data["user"]
+        token, _ = Token.objects.get_or_create(user=user)
+        return Response(
+            {"token": token.key, "user": UserProfileSerializer(user).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class AuthStatusView(APIView):
+    """Return current authentication status."""
+
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        if request.user and request.user.is_authenticated:
+            return Response({"authenticated": True, "user": UserProfileSerializer(request.user).data})
+        return Response({"authenticated": False, "user": None})
 
 
 class LogoutView(APIView):
@@ -70,6 +106,35 @@ class ProfileView(APIView):
 
     def get(self, request):
         return Response(UserProfileSerializer(request.user).data)
+
+
+class ChangePasswordView(APIView):
+    """Change password for the authenticated user and rotate their token."""
+
+    def post(self, request):
+        serializer = ChangePasswordSerializer(data=request.data, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+        user = request.user
+        user.set_password(serializer.validated_data["new_password"])
+        user.save()
+        Token.objects.filter(user=user).delete()
+        new_token = Token.objects.create(user=user)
+        return Response({"detail": "Password updated successfully.", "token": new_token.key})
+
+
+class WorkspaceViewSet(viewsets.ModelViewSet):
+    """Manage user-owned research workspaces."""
+
+    serializer_class = WorkspaceSerializer
+
+    def get_queryset(self):
+        qs = Workspace.objects.all()
+        if not self.request.user.is_staff:
+            qs = qs.filter(owner=self.request.user)
+        return qs
+
+    def perform_create(self, serializer):
+        serializer.save(owner=self.request.user)
 
 
 class InstitutionalDatasetViewSet(viewsets.ModelViewSet):
@@ -89,6 +154,9 @@ class InstitutionalDatasetViewSet(viewsets.ModelViewSet):
         category = self.request.query_params.get("category")
         if category:
             qs = qs.filter(category=category)
+        workspace_id = self.request.query_params.get("workspace")
+        if workspace_id:
+            qs = qs.filter(workspace_id=workspace_id)
         return qs
 
     def create(self, request, *args, **kwargs):
@@ -99,6 +167,13 @@ class InstitutionalDatasetViewSet(viewsets.ModelViewSet):
         auth_raw = str(request.data.get("authorization_confirmed", "")).lower()
         auth_confirmed = auth_raw in {"true", "1", "yes", "on"}
 
+        workspace = None
+        workspace_id = request.data.get("workspace")
+        if workspace_id:
+            workspace = Workspace.objects.filter(id=workspace_id, owner=request.user).first()
+            if not workspace:
+                return Response({"workspace": "Invalid workspace."}, status=status.HTTP_400_BAD_REQUEST)
+
         try:
             dataset = ingest_uploaded_dataset(
                 user=request.user,
@@ -107,6 +182,7 @@ class InstitutionalDatasetViewSet(viewsets.ModelViewSet):
                 description=request.data.get("description", ""),
                 category=request.data.get("category", InstitutionalDataset.Category.STUDENT_ACADEMIC),
                 authorization_confirmed=auth_confirmed,
+                workspace=workspace,
             )
         except ValueError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
@@ -172,19 +248,55 @@ class InstitutionalDatasetViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
 
         overrides = serializer.validated_data["column_overrides"]
+        preprocessing_config = serializer.validated_data.get("preprocessing_config", {})
+
         file_path = settings.PROJECT_ROOT / dataset.file_path
         df = pd.read_csv(file_path)
+
+        valid_sdtypes = {"numerical", "categorical", "ordinal", "datetime", "boolean", "id"}
+        invalid_cols = [c for c in overrides if c not in df.columns]
+        if invalid_cols:
+            return Response(
+                {"column_overrides": f"Unknown columns: {invalid_cols}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        invalid_types = [t for t in overrides.values() if t not in valid_sdtypes]
+        if invalid_types:
+            return Response(
+                {"column_overrides": f"Unsupported types: {invalid_types}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         id_cols = [c for c, t in overrides.items() if t == "id"]
         model_df = df.drop(columns=id_cols, errors="ignore")
+        if model_df.empty or len(model_df.columns) == 0:
+            return Response(
+                {"column_overrides": "At least one non-identifier column is required for modeling."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         metadata = build_sdv_metadata(
             model_df,
             table_name="records",
             column_overrides={k: v for k, v in overrides.items() if k in model_df.columns and v != "id"},
         )
         dataset.column_overrides = overrides
+        dataset.preprocessing_config = preprocessing_config
         dataset.metadata_json = metadata.to_dict()
+        dataset.metadata_version = dataset.metadata_version + 1
         dataset.metadata_confirmed = True
-        dataset.save(update_fields=["column_overrides", "metadata_json", "metadata_confirmed", "updated_at"])
+        dataset.validation_warnings = build_metadata_warnings(dataset.profile_json, overrides)
+        dataset.save(
+            update_fields=[
+                "column_overrides",
+                "preprocessing_config",
+                "metadata_json",
+                "metadata_version",
+                "metadata_confirmed",
+                "validation_warnings",
+                "updated_at",
+            ]
+        )
         log_audit_event(request.user, "confirm_metadata", "InstitutionalDataset", str(dataset.id))
         return Response(InstitutionalDatasetSerializer(dataset).data)
 
@@ -195,9 +307,15 @@ class GenerationJobViewSet(viewsets.ModelViewSet):
     http_method_names = ["get", "post", "delete", "head", "options"]
 
     def get_queryset(self):
-        qs = GenerationJob.objects.select_related("dataset", "created_by").all()
+        qs = GenerationJob.objects.select_related("dataset", "created_by", "workspace").all()
         if not self.request.user.is_staff:
             qs = qs.filter(created_by=self.request.user)
+        dataset_id = self.request.query_params.get("dataset")
+        if dataset_id:
+            qs = qs.filter(dataset_id=dataset_id)
+        workspace_id = self.request.query_params.get("workspace")
+        if workspace_id:
+            qs = qs.filter(workspace_id=workspace_id)
         return qs
 
     def get_serializer_class(self):
@@ -205,18 +323,29 @@ class GenerationJobViewSet(viewsets.ModelViewSet):
             return GenerationJobCreateSerializer
         return GenerationJobSerializer
 
+    def _dispatch_job(self, job: GenerationJob):
+        job_id = str(job.id)
+        if settings.CELERY_TASK_ALWAYS_EAGER:
+            run_generation_experiment_task.delay(job_id)
+        else:
+            transaction.on_commit(lambda: run_generation_experiment_task.delay(job_id))
+
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        job = serializer.save(created_by=request.user)
-        log_audit_event(
-            request.user,
-            "start_experiment",
-            "GenerationJob",
-            str(job.id),
-            {"model_type": job.model_type, "num_rows": job.num_rows},
-        )
-        run_generation_experiment_task.delay(str(job.id))
+        with transaction.atomic():
+            job = serializer.save(created_by=request.user, status=GenerationJob.Status.QUEUED)
+            log_audit_event(
+                request.user,
+                "start_experiment",
+                "GenerationJob",
+                str(job.id),
+                {"model_type": job.model_type, "num_rows": job.num_rows},
+            )
+            if not settings.CELERY_TASK_ALWAYS_EAGER:
+                self._dispatch_job(job)
+        if settings.CELERY_TASK_ALWAYS_EAGER:
+            self._dispatch_job(job)
         job.refresh_from_db()
         http_status = (
             status.HTTP_201_CREATED
@@ -227,41 +356,62 @@ class GenerationJobViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["post"])
     def batch(self, request):
-        """Launch experiments for multiple selected models using identical configuration."""
+        """Transaction-safe launch of multiple selected models using identical configuration."""
         model_types = request.data.get("model_types", ["gaussian_copula", "ctgan", "tvae"])
         created_jobs = []
-        for mtype in model_types:
-            payload = {**request.data, "model_type": mtype}
-            serializer = GenerationJobCreateSerializer(data=payload, context={"request": request})
-            serializer.is_valid(raise_exception=True)
-            job = serializer.save(created_by=request.user)
-            run_generation_experiment_task.delay(str(job.id))
+        with transaction.atomic():
+            for mtype in model_types:
+                payload = {**request.data, "model_type": mtype}
+                serializer = GenerationJobCreateSerializer(data=payload, context={"request": request})
+                serializer.is_valid(raise_exception=True)
+                job = serializer.save(created_by=request.user, status=GenerationJob.Status.QUEUED)
+                created_jobs.append(job)
+                if not settings.CELERY_TASK_ALWAYS_EAGER:
+                    self._dispatch_job(job)
+        if settings.CELERY_TASK_ALWAYS_EAGER:
+            for job in created_jobs:
+                self._dispatch_job(job)
+        for job in created_jobs:
             job.refresh_from_db()
-            created_jobs.append(job)
         return Response(GenerationJobSerializer(created_jobs, many=True).data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=["post"])
     def rerun(self, request, pk=None):
         """Clone an existing experiment into a fresh GenerationJob without overwriting history."""
         source_job = self.get_object()
-        new_job = GenerationJob.objects.create(
-            dataset=source_job.dataset,
-            model_type=source_job.model_type,
-            num_rows=source_job.num_rows,
-            epochs=source_job.epochs,
-            batch_size=source_job.batch_size,
-            random_seed=source_job.random_seed,
-            model_config=source_job.model_config,
-            created_by=request.user,
-        )
-        run_generation_experiment_task.delay(str(new_job.id))
+        with transaction.atomic():
+            new_job = GenerationJob.objects.create(
+                workspace=source_job.workspace,
+                dataset=source_job.dataset,
+                model_type=source_job.model_type,
+                num_rows=source_job.num_rows,
+                epochs=source_job.epochs,
+                batch_size=source_job.batch_size,
+                random_seed=source_job.random_seed,
+                model_config=source_job.model_config,
+                status=GenerationJob.Status.QUEUED,
+                created_by=request.user,
+            )
+            if not settings.CELERY_TASK_ALWAYS_EAGER:
+                self._dispatch_job(new_job)
+        if settings.CELERY_TASK_ALWAYS_EAGER:
+            self._dispatch_job(new_job)
         new_job.refresh_from_db()
         return Response(GenerationJobSerializer(new_job).data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):
         job = self.get_object()
-        if job.status in (GenerationJob.Status.PENDING, GenerationJob.Status.RUNNING):
+        cancellable = {
+            GenerationJob.Status.PENDING,
+            GenerationJob.Status.QUEUED,
+            GenerationJob.Status.PROFILING,
+            GenerationJob.Status.TRAINING,
+            GenerationJob.Status.SAMPLING,
+            GenerationJob.Status.VALIDATING,
+            GenerationJob.Status.EVALUATING,
+        }
+        if job.status in cancellable:
             job.status = GenerationJob.Status.CANCELLED
             job.save(update_fields=["status"])
         return Response(GenerationJobSerializer(job).data)
@@ -330,7 +480,7 @@ class GenerationJobViewSet(viewsets.ModelViewSet):
 
 
 class EvaluationResultListView(APIView):
-    """List comparative evaluation metrics across all models."""
+    """List comparative benchmark evaluation metrics."""
 
     def get(self, request):
         queryset = EvaluationResult.objects.all()

@@ -8,6 +8,7 @@ import type {
   JobPreview,
   ModelType,
   UserProfile,
+  Workspace,
 } from "./types";
 
 export const API_BASE =
@@ -53,22 +54,52 @@ async function request<T>(
   return response.json() as Promise<T>;
 }
 
-export async function login(username: string, password: string): Promise<string> {
-  const data = await request<{ token: string }>("/auth/token/", null, {
+export async function login(
+  identifier: string,
+  password: string,
+  rememberMe = true
+): Promise<{ token: string; user: UserProfile }> {
+  return request<{ token: string; user: UserProfile }>("/auth/login/", null, {
     method: "POST",
-    body: JSON.stringify({ username, password }),
+    body: JSON.stringify({ identifier, password, remember_me: rememberMe }),
   });
-  return data.token;
 }
 
-export async function registerUser(
-  username: string,
-  email: string,
-  password: string
-): Promise<{ token: string; user: UserProfile }> {
+export async function registerUser(payload: {
+  full_name: string;
+  username: string;
+  email: string;
+  password: string;
+  confirm_password: string;
+  terms_accepted: boolean;
+}): Promise<{ token: string; user: UserProfile }> {
   return request<{ token: string; user: UserProfile }>("/auth/register/", null, {
     method: "POST",
-    body: JSON.stringify({ username, email, password }),
+    body: JSON.stringify(payload),
+  });
+}
+
+export function changePassword(
+  token: string,
+  payload: { current_password: string; new_password: string; confirm_password: string }
+): Promise<{ detail: string; token: string }> {
+  return request<{ detail: string; token: string }>("/auth/change-password/", token, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function listWorkspaces(token: string): Promise<Workspace[]> {
+  return request<Workspace[]>("/workspaces/", token);
+}
+
+export function createWorkspace(
+  token: string,
+  payload: { name: string; description?: string }
+): Promise<Workspace> {
+  return request<Workspace>("/workspaces/", token, {
+    method: "POST",
+    body: JSON.stringify(payload),
   });
 }
 
@@ -120,11 +151,15 @@ export function previewDataset(
 export function confirmDatasetMetadata(
   token: string,
   datasetId: string,
-  columnOverrides: Record<string, string>
+  columnOverrides: Record<string, string>,
+  preprocessingConfig: Record<string, unknown> = {}
 ): Promise<InstitutionalDataset> {
   return request<InstitutionalDataset>(`/datasets/${datasetId}/confirm-metadata/`, token, {
     method: "POST",
-    body: JSON.stringify({ column_overrides: columnOverrides }),
+    body: JSON.stringify({
+      column_overrides: columnOverrides,
+      preprocessing_config: preprocessingConfig,
+    }),
   });
 }
 

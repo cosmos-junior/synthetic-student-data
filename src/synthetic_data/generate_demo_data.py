@@ -90,7 +90,7 @@ def generate_demo_data(number_of_students=500, random_seed=42):
 
     data = pd.DataFrame({
         "student_id": [
-            f"IN17{i:05d}"
+            f"IN7{i:05d}"
             for i in range(1, number_of_students + 1)
         ],
         "age": age,

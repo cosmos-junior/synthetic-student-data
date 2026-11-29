@@ -83,7 +83,7 @@ Creates a reproducible simulated development dataset (`number_of_students=500`, 
 - Generates `age` from a normal distribution centered at `19 + year * 1.1` (std `2.2`), clipped to `[17, 35]` and rounded to integers.
 - Introduces a latent `ability` variable (`Normal(0, 1)`) so that `attendance_percentage`, `coursework_score`, and `exam_score` share realistic positive correlation instead of being independent noise.
 - Computes `final_score`, `grade`, and `academic_status` using `COURSEWORK_WEIGHT`, `EXAM_WEIGHT`, `determine_grade`, and `determine_status` from `schema.py`.
-- Generates sequential IDs (`IN1700001`–`IN1700500`).
+- Generates sequential IDs (`IN700001`–`IN700500`).
 - `save_demo_data(data)` writes the result to `data/raw/demo_student_data.csv`.
 
 ### 4.2 `src/synthetic_data/analyze_data.py`
@@ -122,7 +122,7 @@ Centralizes the shared training, sampling, post-processing, saving, and validati
 4. Samples `number_of_rows` records using `synthesizer.sample(num_rows=number_of_rows)`. Because SDV `2.2.0` returns `dict[str, pd.DataFrame]` when using `Metadata.detect_from_dataframes`, it unwraps `sampled_data["student_records"]`.
 5. **Deterministic post-processing:** Recomputes `final_score`, `grade`, and `academic_status` from the sampled `coursework_score` and `exam_score` using `COURSEWORK_WEIGHT`, `EXAM_WEIGHT`, `determine_grade`, and `determine_status`.
    - *Why:* Generative models sample columns probabilistically with noise. Without post-processing, sampled `final_score`, `grade`, and `academic_status` values frequently contradict the exact academic formula.
-6. Inserts fresh synthetic `student_id` values (`IN1700001`–`IN1700500`) at column index `0`.
+6. Inserts fresh synthetic `student_id` values (`IN700001`–`IN700500`) at column index `0`.
 7. Saves the dataset to `outputs/<output_filename>` and runs `validate_student_data(synthetic_data)`, printing validation results, the first five rows, and a numerical summary.
 
 ---

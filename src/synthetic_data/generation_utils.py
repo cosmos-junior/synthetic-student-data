@@ -109,10 +109,10 @@ def run_synthesizer_pipeline(
     if apply_student_rules:
         synthetic_data = apply_student_post_processing(synthetic_data)
 
-    # Generate fresh synthetic identifiers (preserving agreed IN1700001 format for student_id)
+    # Generate fresh synthetic identifiers (preserving agreed IN700001 format for student_id)
     for col in id_cols:
         if col == "student_id" or col not in synthetic_data.columns:
-            prefix = "IN17" if col == "student_id" else "SYN"
+            prefix = "IN7" if col == "student_id" else "SYN"
             synthetic_data.insert(
                 0 if col == "student_id" else len(synthetic_data.columns),
                 col,

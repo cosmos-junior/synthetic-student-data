@@ -1,15 +1,27 @@
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ShieldAlert } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { listEvaluations } from "../api";
+import { listDatasets, listJobs } from "../api";
 
 export function PrivacyPage({ token }: { token: string }) {
-  const { data: results = [], isLoading } = useQuery({
-    queryKey: ["evaluations"],
-    queryFn: () => listEvaluations(token),
+  const [selectedDataset, setSelectedDataset] = useState<string>("all");
+  const { data: datasets = [] } = useQuery({ queryKey: ["datasets", ""], queryFn: () => listDatasets(token) });
+  const { data: jobs = [], isLoading } = useQuery({ queryKey: ["jobs"], queryFn: () => listJobs(token) });
+
+  const completedJobs = jobs.filter((j) => {
+    if (j.status !== "completed" || !j.evaluation_json?.privacy) return false;
+    if (selectedDataset === "all") return true;
+    if (selectedDataset === "builtin") return j.dataset === null;
+    return j.dataset === selectedDataset;
   });
 
-  const synthResults = results.filter((r) => r.model_name !== "Real Baseline (TRTR)");
+  const chartData = completedJobs.map((j) => ({
+    label: `${j.model_type_display} (${j.id.slice(0, 6)})`,
+    new_row_synthesis: Number(j.evaluation_json.privacy?.new_row_synthesis ?? 0),
+    dcr_baseline_protection: Number(j.evaluation_json.privacy?.dcr_baseline_protection ?? 0),
+    disclosure_protection: Number(j.evaluation_json.privacy?.disclosure_protection ?? 0),
+  }));
 
   function riskBadge(label: string) {
     if (label.includes("Low")) return "bg-emerald-50 text-emerald-700";
@@ -19,31 +31,46 @@ export function PrivacyPage({ token }: { token: string }) {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-slate-900">Privacy Risk Analysis</h1>
-        <p className="text-sm text-slate-500">
-          Empirical disclosure, nearest-neighbour distance (DCR), and duplicate indicators across synthetic models.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900">Privacy Risk Analysis</h1>
+          <p className="text-sm text-slate-500">
+            Experiment-specific disclosure, nearest-neighbour distance (DCR), and duplicate indicators.
+          </p>
+        </div>
+        <select
+          value={selectedDataset}
+          onChange={(e) => setSelectedDataset(e.target.value)}
+          className="px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
+        >
+          <option value="all">All Your Completed Experiments</option>
+          <option value="builtin">Built-in Student Academic Dataset</option>
+          {datasets.map((d) => (
+            <option key={d.id} value={d.id}>
+              {d.name}
+            </option>
+          ))}
+        </select>
       </div>
 
       <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 flex items-start gap-3 text-xs text-amber-900">
         <ShieldAlert className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
         <div>
-          <strong>Methodological Limitation:</strong> These metrics are empirical privacy-risk indicators (higher{" "}
-          <code>NewRowSynthesis</code>, <code>DCRBaselineProtection</code>, and <code>DisclosureProtection</code> indicate
-          lower observed risk; lower <code>Membership Inference Risk</code> and duplicate rates are better). They do{" "}
-          <strong>not</strong> constitute formal Differential Privacy guarantees.
+          <strong>Methodological Limitation:</strong> Higher <code>NewRowSynthesis</code>,{" "}
+          <code>DCRBaselineProtection</code>, and <code>DisclosureProtection</code> indicate lower observed empirical
+          risk; lower duplicate rates are better. These indicators are <strong>not</strong> formal Differential Privacy
+          guarantees.
         </div>
       </div>
 
-      {synthResults.length > 0 && (
+      {chartData.length > 0 && (
         <section className="bg-white rounded-xl border border-slate-200 p-5">
           <h2 className="text-base font-semibold text-slate-900 mb-4">Privacy Protection Indicators</h2>
           <div className="h-72">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={synthResults}>
+              <BarChart data={chartData}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                <XAxis dataKey="model_name" tick={{ fontSize: 12 }} />
+                <XAxis dataKey="label" tick={{ fontSize: 11 }} />
                 <YAxis domain={[0, 1]} tick={{ fontSize: 12 }} />
                 <Tooltip />
                 <Legend />
@@ -61,14 +88,14 @@ export function PrivacyPage({ token }: { token: string }) {
           <table className="w-full text-left text-xs">
             <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase">
               <tr>
-                <th className="px-4 py-3">Model</th>
+                <th className="px-4 py-3">Experiment / Model</th>
+                <th className="px-4 py-3">Dataset</th>
                 <th className="px-4 py-3">Risk Band</th>
                 <th className="px-4 py-3">New Row Synth</th>
                 <th className="px-4 py-3">DCR Prot.</th>
                 <th className="px-4 py-3">Disclosure Prot.</th>
                 <th className="px-4 py-3">DCR Mean / Min</th>
                 <th className="px-4 py-3">Near-Dup Rate</th>
-                <th className="px-4 py-3">MIA Risk</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -78,25 +105,35 @@ export function PrivacyPage({ token }: { token: string }) {
                     Loading privacy metrics...
                   </td>
                 </tr>
+              ) : completedJobs.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="px-4 py-6 text-slate-500">
+                    No completed experiments for this dataset selection.
+                  </td>
+                </tr>
               ) : (
-                synthResults.map((r) => (
-                  <tr key={r.id}>
-                    <td className="px-4 py-3 font-semibold text-slate-900">{r.model_name}</td>
-                    <td className="px-4 py-3">
-                      <span className={`px-2 py-0.5 rounded-full font-medium ${riskBadge(r.privacy_risk_label)}`}>
-                        {r.privacy_risk_label || "Moderate observed risk"}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3">{r.new_row_synthesis?.toFixed(4) ?? "—"}</td>
-                    <td className="px-4 py-3">{r.dcr_baseline_protection?.toFixed(4) ?? "—"}</td>
-                    <td className="px-4 py-3">{r.disclosure_protection?.toFixed(4) ?? "—"}</td>
-                    <td className="px-4 py-3">
-                      {r.dcr_mean?.toFixed(3) ?? "—"} / {r.dcr_min?.toFixed(3) ?? "—"}
-                    </td>
-                    <td className="px-4 py-3">{r.near_duplicate_rate?.toFixed(4) ?? "—"}</td>
-                    <td className="px-4 py-3">{r.membership_inference_risk?.toFixed(4) ?? "—"}</td>
-                  </tr>
-                ))
+                completedJobs.map((j) => {
+                  const p = j.evaluation_json.privacy ?? {};
+                  const label = String(p.privacy_risk_label ?? "Moderate observed risk");
+                  return (
+                    <tr key={j.id}>
+                      <td className="px-4 py-3 font-semibold text-slate-900">
+                        {j.model_type_display} <span className="text-slate-400">({j.id.slice(0, 6)})</span>
+                      </td>
+                      <td className="px-4 py-3 text-slate-600">{j.dataset_name}</td>
+                      <td className="px-4 py-3">
+                        <span className={`px-2 py-0.5 rounded-full font-medium ${riskBadge(label)}`}>{label}</span>
+                      </td>
+                      <td className="px-4 py-3">{p.new_row_synthesis ?? "—"}</td>
+                      <td className="px-4 py-3">{p.dcr_baseline_protection ?? "—"}</td>
+                      <td className="px-4 py-3">{p.disclosure_protection ?? "—"}</td>
+                      <td className="px-4 py-3">
+                        {p.dcr_mean ?? "—"} / {p.dcr_min ?? "—"}
+                      </td>
+                      <td className="px-4 py-3">{p.near_duplicate_rate ?? "—"}</td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

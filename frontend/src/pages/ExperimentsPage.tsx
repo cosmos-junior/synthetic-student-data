@@ -104,7 +104,9 @@ export function ExperimentsPage({ token }: { token: string }) {
                         >
                           <RotateCcw className="w-3.5 h-3.5" />
                         </button>
-                        {(job.status === "pending" || job.status === "running") && (
+                        {["pending", "queued", "profiling", "training", "sampling", "validating", "evaluating"].includes(
+                          job.status
+                        ) && (
                           <button
                             type="button"
                             onClick={() => cancelMutation.mutate(job.id)}

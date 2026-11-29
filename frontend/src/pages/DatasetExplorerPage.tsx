@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
-import { CheckCircle2, Search } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Search } from "lucide-react";
+import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { confirmDatasetMetadata, listDatasets, previewDataset } from "../api";
 
 const SDTYPE_OPTIONS = ["numerical", "categorical", "ordinal", "datetime", "boolean", "id"];
@@ -14,7 +15,10 @@ export function DatasetExplorerPage({ token }: { token: string }) {
   const [sortBy, setSortBy] = useState("");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
   const [overrides, setOverrides] = useState<Record<string, string>>({});
+  const [missingStrategy, setMissingStrategy] = useState<"keep" | "drop_rows" | "impute_median_mode">("keep");
+  const [excludedCols, setExcludedCols] = useState<string[]>([]);
   const [confirmMsg, setConfirmMsg] = useState<string | null>(null);
+  const [confirmErr, setConfirmErr] = useState<string | null>(null);
   const queryClient = useQueryClient();
 
   const { data: datasets = [] } = useQuery({
@@ -27,6 +31,8 @@ export function DatasetExplorerPage({ token }: { token: string }) {
   useEffect(() => {
     if (activeDataset) {
       setOverrides(activeDataset.column_overrides ?? {});
+      setMissingStrategy(activeDataset.preprocessing_config?.missing_strategy ?? "keep");
+      setExcludedCols(activeDataset.preprocessing_config?.excluded_columns ?? []);
     }
   }, [activeDataset?.id]);
 
@@ -44,10 +50,19 @@ export function DatasetExplorerPage({ token }: { token: string }) {
   });
 
   const confirmMutation = useMutation({
-    mutationFn: () => confirmDatasetMetadata(token, activeDataset!.id, overrides),
+    mutationFn: () =>
+      confirmDatasetMetadata(token, activeDataset!.id, overrides, {
+        missing_strategy: missingStrategy,
+        excluded_columns: excludedCols,
+      }),
     onSuccess: () => {
-      setConfirmMsg("SDV metadata confirmed and saved.");
+      setConfirmErr(null);
+      setConfirmMsg("SDV metadata and preprocessing configuration confirmed.");
       void queryClient.invalidateQueries({ queryKey: ["datasets"] });
+    },
+    onError: (err) => {
+      setConfirmMsg(null);
+      setConfirmErr(err instanceof Error ? err.message : "Failed to save metadata.");
     },
   });
 
@@ -61,6 +76,11 @@ export function DatasetExplorerPage({ token }: { token: string }) {
 
   const profile = activeDataset.profile_json;
   const totalPages = preview ? Math.max(1, Math.ceil(preview.total_rows / preview.page_size)) : 1;
+  const missingChartData = profile.columns.map((c) => ({
+    name: c.name,
+    missing_pct: c.missing_pct,
+    outliers: c.stats?.outlier_count ?? 0,
+  }));
 
   return (
     <div className="space-y-6">
@@ -68,7 +88,7 @@ export function DatasetExplorerPage({ token }: { token: string }) {
         <div>
           <h1 className="text-2xl font-bold text-slate-900">Dataset Explorer &amp; Metadata</h1>
           <p className="text-sm text-slate-500">
-            Inspect automated statistical profiling, review identifier exclusions, and confirm SDV column types.
+            Inspect statistical profiling, configure preprocessing, and confirm SDV column classifications.
           </p>
         </div>
         <select
@@ -77,6 +97,7 @@ export function DatasetExplorerPage({ token }: { token: string }) {
             setSearchParams({ dataset: e.target.value });
             setPage(1);
             setConfirmMsg(null);
+            setConfirmErr(null);
           }}
           className="px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
         >
@@ -87,6 +108,17 @@ export function DatasetExplorerPage({ token }: { token: string }) {
           ))}
         </select>
       </div>
+
+      {activeDataset.validation_warnings.length > 0 && (
+        <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 flex items-start gap-3 text-xs text-amber-900">
+          <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+          <ul className="space-y-1 list-disc pl-4">
+            {activeDataset.validation_warnings.map((w, i) => (
+              <li key={i}>{w}</li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
         <div className="bg-white rounded-xl border border-slate-200 p-4">
@@ -109,12 +141,30 @@ export function DatasetExplorerPage({ token }: { token: string }) {
         </div>
       </div>
 
+      <section className="bg-white rounded-xl border border-slate-200 p-5">
+        <h2 className="text-base font-semibold text-slate-900 mb-3">Data Quality: Missing % &amp; Outlier Counts</h2>
+        <div className="h-56">
+          <ResponsiveContainer width="100%" height="100%">
+            <BarChart data={missingChartData}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+              <XAxis dataKey="name" tick={{ fontSize: 11 }} />
+              <YAxis tick={{ fontSize: 11 }} />
+              <Tooltip />
+              <Bar dataKey="missing_pct" name="Missing %" fill="#f59e0b" radius={[4, 4, 0, 0]} />
+              <Bar dataKey="outliers" name="IQR Outliers" fill="#0d9488" radius={[4, 4, 0, 0]} />
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+      </section>
+
       <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold text-slate-900">SDV Metadata &amp; Column Classification</h2>
+            <h2 className="text-base font-semibold text-slate-900">
+              SDV Metadata &amp; Preprocessing (v{activeDataset.metadata_version ?? 1})
+            </h2>
             <p className="text-xs text-slate-500">
-              Columns marked as <strong>id</strong> are excluded from model training and regenerated synthetically.
+              Original uploaded CSV is preserved; preprocessing applies only to the modeling copy.
             </p>
           </div>
           <button
@@ -124,8 +174,21 @@ export function DatasetExplorerPage({ token }: { token: string }) {
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold cursor-pointer"
           >
             <CheckCircle2 className="w-4 h-4" />
-            {confirmMutation.isPending ? "Saving..." : "Confirm Metadata"}
+            {confirmMutation.isPending ? "Saving..." : "Confirm Metadata & Preprocessing"}
           </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-4 p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs">
+          <label className="font-semibold text-slate-700">Missing-Value Treatment:</label>
+          <select
+            value={missingStrategy}
+            onChange={(e) => setMissingStrategy(e.target.value as "keep" | "drop_rows" | "impute_median_mode")}
+            className="px-2.5 py-1.5 rounded border border-slate-300 bg-white"
+          >
+            <option value="keep">Keep as-is (let SDV model missingness)</option>
+            <option value="impute_median_mode">Impute (Median for numeric, Mode for categorical)</option>
+            <option value="drop_rows">Drop rows containing missing values</option>
+          </select>
         </div>
 
         {confirmMsg && (
@@ -133,11 +196,15 @@ export function DatasetExplorerPage({ token }: { token: string }) {
             {confirmMsg}
           </div>
         )}
+        {confirmErr && (
+          <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs">{confirmErr}</div>
+        )}
 
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase">
               <tr>
+                <th className="px-3 py-2">Exclude</th>
                 <th className="px-3 py-2">Column</th>
                 <th className="px-3 py-2">SDV Type</th>
                 <th className="px-3 py-2">Unique</th>
@@ -149,6 +216,17 @@ export function DatasetExplorerPage({ token }: { token: string }) {
             <tbody className="divide-y divide-slate-100">
               {profile.columns.map((col) => (
                 <tr key={col.name}>
+                  <td className="px-3 py-2">
+                    <input
+                      type="checkbox"
+                      checked={excludedCols.includes(col.name)}
+                      onChange={(e) =>
+                        setExcludedCols((prev) =>
+                          e.target.checked ? [...prev, col.name] : prev.filter((x) => x !== col.name)
+                        )
+                      }
+                    />
+                  </td>
                   <td className="px-3 py-2 font-medium text-slate-900">{col.name}</td>
                   <td className="px-3 py-2">
                     <select
@@ -177,7 +255,9 @@ export function DatasetExplorerPage({ token }: { token: string }) {
                   </td>
                   <td className="px-3 py-2 text-slate-500">
                     {col.stats
-                      ? `min ${col.stats.min} · mean ${col.stats.mean} · max ${col.stats.max}`
+                      ? `min ${col.stats.min} · mean ${col.stats.mean} · max ${col.stats.max} (outliers: ${
+                          col.stats.outlier_count ?? 0
+                        })`
                       : col.top_categories
                       ? Object.keys(col.top_categories).slice(0, 3).join(", ")
                       : "—"}

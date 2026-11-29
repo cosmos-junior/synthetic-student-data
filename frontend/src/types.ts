@@ -4,8 +4,18 @@ export interface UserProfile {
   id: number;
   username: string;
   email: string;
+  full_name?: string;
   is_staff: boolean;
   date_joined: string;
+}
+
+export interface Workspace {
+  id: string;
+  name: string;
+  description: string;
+  dataset_count: number;
+  experiment_count: number;
+  created_at: string;
 }
 
 export interface ColumnProfile {
@@ -23,6 +33,7 @@ export interface ColumnProfile {
     mean: number | null;
     median: number | null;
     std: number | null;
+    outlier_count?: number;
   };
   top_categories?: Record<string, number>;
 }
@@ -58,6 +69,11 @@ export interface InstitutionalDataset {
   profile_json: DatasetProfile;
   metadata_json: Record<string, unknown>;
   column_overrides: Record<string, string>;
+  preprocessing_config?: {
+    missing_strategy?: "keep" | "drop_rows" | "impute_median_mode";
+    excluded_columns?: string[];
+  };
+  metadata_version?: number;
   metadata_confirmed: boolean;
   validation_warnings: string[];
   owner_username: string;
@@ -98,7 +114,17 @@ export interface GenerationJob {
   training_row_count: number;
   sdv_version: string;
   model_config: Record<string, unknown>;
-  status: "pending" | "running" | "completed" | "failed" | "cancelled";
+  status:
+    | "pending"
+    | "queued"
+    | "profiling"
+    | "training"
+    | "sampling"
+    | "validating"
+    | "evaluating"
+    | "completed"
+    | "failed"
+    | "cancelled";
   output_file: string;
   validation_passed: boolean;
   validation_errors: string[];
@@ -110,7 +136,19 @@ export interface GenerationJob {
   evaluation_json: {
     fidelity?: Record<string, number>;
     privacy?: Record<string, number | string | null>;
-    ml_utility?: Record<string, Record<string, number>>;
+    ml_utility?: {
+      target_column?: string;
+      regression_target?: string;
+      trtr?: Record<string, number>;
+      tstr?: Record<string, number>;
+    };
+    suitability_assessment?: {
+      preserved_well?: string[];
+      not_preserved_well?: string[];
+      privacy_assessment?: string;
+      ml_utility_assessment?: string;
+      limitations?: string[];
+    };
   };
   error_message: string;
   duration_seconds: number | null;

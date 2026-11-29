@@ -1,5 +1,7 @@
+import { useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { API_BASE, fetchProfile } from "../api";
+import { API_BASE, changePassword, fetchProfile } from "../api";
+import { PasswordField } from "../components/auth/AuthFields";
 
 export function SettingsPage() {
   const docsUrl = API_BASE.replace(/\/api\/?$/, "/api/docs/");
@@ -30,9 +32,9 @@ export function SettingsPage() {
         </div>
         <div className="border-t border-slate-100 pt-4 text-xs text-slate-600 space-y-1">
           <p>
-            <strong>Data Protection Controls:</strong> Token-authenticated endpoints, per-user dataset &amp; experiment
-            ownership isolation, private server-side file storage, CSV formula-injection neutralization, and audit
-            logging.
+            <strong>Data Protection Controls:</strong> Token-authenticated endpoints with rate limiting, per-user
+            dataset &amp; experiment ownership isolation, private server-side file storage, CSV formula-injection
+            neutralization, and audit logging.
           </p>
         </div>
       </div>
@@ -40,17 +42,55 @@ export function SettingsPage() {
   );
 }
 
-export function ProfilePage({ token, onLogout }: { token: string; onLogout: () => void }) {
+export function ProfilePage({
+  token,
+  onTokenRotated,
+  onLogout,
+}: {
+  token: string;
+  onTokenRotated: (newToken: string) => void;
+  onLogout: () => void;
+}) {
   const { data: profile, isLoading } = useQuery({
     queryKey: ["profile"],
     queryFn: () => fetchProfile(token),
   });
 
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [pwMsg, setPwMsg] = useState<string | null>(null);
+  const [pwErr, setPwErr] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  async function handleChangePassword(e: FormEvent) {
+    e.preventDefault();
+    setPwMsg(null);
+    setPwErr(null);
+    setSaving(true);
+    try {
+      const res = await changePassword(token, {
+        current_password: currentPassword,
+        new_password: newPassword,
+        confirm_password: confirmPassword,
+      });
+      onTokenRotated(res.token);
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setPwMsg(res.detail);
+    } catch (err) {
+      setPwErr(err instanceof Error ? err.message : "Failed to update password.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
   return (
     <div className="max-w-xl space-y-6">
       <div>
-        <h1 className="text-2xl font-bold text-slate-900">User Profile</h1>
-        <p className="text-sm text-slate-500">Authenticated researcher account details.</p>
+        <h1 className="text-2xl font-bold text-slate-900">User Profile &amp; Security</h1>
+        <p className="text-sm text-slate-500">Authenticated researcher account details and password management.</p>
       </div>
 
       <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-4 text-sm">
@@ -58,6 +98,10 @@ export function ProfilePage({ token, onLogout }: { token: string; onLogout: () =
           <p className="text-slate-500">Loading profile...</p>
         ) : (
           <dl className="space-y-3">
+            <div className="flex justify-between">
+              <dt className="text-slate-500">Full Name</dt>
+              <dd className="font-medium text-slate-900">{profile.full_name || "Not set"}</dd>
+            </div>
             <div className="flex justify-between">
               <dt className="text-slate-500">Username</dt>
               <dd className="font-semibold text-slate-900">{profile.username}</dd>
@@ -85,6 +129,42 @@ export function ProfilePage({ token, onLogout }: { token: string; onLogout: () =
           Sign Out &amp; Invalidate Token
         </button>
       </div>
+
+      <form onSubmit={handleChangePassword} className="bg-white rounded-xl border border-slate-200 p-6 space-y-4">
+        <h2 className="text-base font-semibold text-slate-900">Change Password</h2>
+        <PasswordField
+          id="current_pw"
+          label="Current Password"
+          required
+          value={currentPassword}
+          onChange={(e) => setCurrentPassword(e.target.value)}
+        />
+        <PasswordField
+          id="new_pw"
+          label="New Password"
+          required
+          minLength={8}
+          value={newPassword}
+          onChange={(e) => setNewPassword(e.target.value)}
+        />
+        <PasswordField
+          id="confirm_pw"
+          label="Confirm New Password"
+          required
+          minLength={8}
+          value={confirmPassword}
+          onChange={(e) => setConfirmPassword(e.target.value)}
+        />
+        {pwErr && <div className="p-2.5 rounded bg-red-50 text-red-700 text-xs">{pwErr}</div>}
+        {pwMsg && <div className="p-2.5 rounded bg-emerald-50 text-emerald-700 text-xs">{pwMsg}</div>}
+        <button
+          type="submit"
+          disabled={saving}
+          className="px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold cursor-pointer"
+        >
+          {saving ? "Updating..." : "Update Password"}
+        </button>
+      </form>
     </div>
   );
 }

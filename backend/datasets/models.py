@@ -1,8 +1,28 @@
-"""Database models for institutional datasets, generation experiments, evaluations, and audit logs."""
+"""Database models for workspaces, institutional datasets, experiments, evaluations, and audit logs."""
 
 import uuid
 from django.conf import settings
 from django.db import models
+
+
+class Workspace(models.Model):
+    """Organizes institutional datasets and experiments into isolated project workspaces."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=120)
+    description = models.TextField(blank=True)
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="workspaces",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self) -> str:
+        return self.name
 
 
 class InstitutionalDataset(models.Model):
@@ -14,6 +34,13 @@ class InstitutionalDataset(models.Model):
         RESEARCH_BENCHMARK = "research_benchmark", "Research Benchmark"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    workspace = models.ForeignKey(
+        Workspace,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="datasets",
+    )
     name = models.CharField(max_length=150)
     description = models.TextField(blank=True)
     category = models.CharField(
@@ -31,6 +58,8 @@ class InstitutionalDataset(models.Model):
     profile_json = models.JSONField(default=dict, blank=True)
     metadata_json = models.JSONField(default=dict, blank=True)
     column_overrides = models.JSONField(default=dict, blank=True)
+    preprocessing_config = models.JSONField(default=dict, blank=True)
+    metadata_version = models.PositiveIntegerField(default=1)
     metadata_confirmed = models.BooleanField(default=False)
     validation_warnings = models.JSONField(default=list, blank=True)
     owner = models.ForeignKey(
@@ -58,12 +87,24 @@ class GenerationJob(models.Model):
 
     class Status(models.TextChoices):
         PENDING = "pending", "Pending"
-        RUNNING = "running", "Running"
+        QUEUED = "queued", "Queued"
+        PROFILING = "profiling", "Profiling"
+        TRAINING = "training", "Training"
+        SAMPLING = "sampling", "Sampling"
+        VALIDATING = "validating", "Validating"
+        EVALUATING = "evaluating", "Evaluating"
         COMPLETED = "completed", "Completed"
         FAILED = "failed", "Failed"
         CANCELLED = "cancelled", "Cancelled"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    workspace = models.ForeignKey(
+        Workspace,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="experiments",
+    )
     dataset = models.ForeignKey(
         InstitutionalDataset,
         on_delete=models.SET_NULL,
@@ -72,6 +113,8 @@ class GenerationJob(models.Model):
         related_name="experiments",
     )
     dataset_fingerprint = models.CharField(max_length=64, blank=True)
+    metadata_version = models.PositiveIntegerField(default=1)
+    preprocessing_decisions = models.JSONField(default=dict, blank=True)
     model_type = models.CharField(max_length=32, choices=ModelType.choices)
     num_rows = models.PositiveIntegerField(default=500)
     epochs = models.PositiveIntegerField(default=300)

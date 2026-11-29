@@ -16,7 +16,7 @@ from src.synthetic_data.validation import validate_student_data
 def _make_valid_df() -> pd.DataFrame:
     rows = [
         {
-            "student_id": "IN1700001",
+            "student_id": "IN700001",
             "age": 20,
             "gender": "Male",
             "programme": "BIT",
@@ -26,7 +26,7 @@ def _make_valid_df() -> pd.DataFrame:
             "exam_score": 80.0,
         },
         {
-            "student_id": "IN1700002",
+            "student_id": "IN700002",
             "age": 22,
             "gender": "Female",
             "programme": "BCS",

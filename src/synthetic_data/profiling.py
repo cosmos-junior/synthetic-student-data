@@ -1,6 +1,8 @@
 """Dataset validation, CSV formula-injection protection, profiling, and SDV metadata helpers."""
 
+import csv
 import hashlib
+import io
 import re
 from pathlib import Path
 from typing import Any
@@ -98,9 +100,10 @@ def validate_uploaded_csv(
     if df.empty or len(df.columns) == 0:
         raise ValueError("CSV file contains no data rows or columns.")
 
-    # Check duplicate column names (pandas renames duplicates as col.1, so inspect header line too)
-    first_line = raw_bytes.splitlines()[0].decode("utf-8", errors="replace")
-    raw_headers = [h.strip().strip('"').strip("'") for h in first_line.split(",")]
+    # Check duplicate column names using csv.reader (handles quoted commas safely)
+    decoded_text = raw_bytes.decode("utf-8", errors="replace")
+    header_reader = csv.reader(io.StringIO(decoded_text))
+    raw_headers = [h.strip() for h in next(header_reader, [])]
     if len(raw_headers) != len(set(raw_headers)):
         raise ValueError("CSV file contains duplicate column names.")
 
@@ -193,12 +196,20 @@ def profile_dataframe(df: pd.DataFrame) -> dict[str, Any]:
 
         if is_numeric:
             clean = series.dropna()
+            outlier_count = 0
+            if len(clean) >= 4:
+                q1 = float(clean.quantile(0.25))
+                q3 = float(clean.quantile(0.75))
+                iqr = q3 - q1
+                if iqr > 0:
+                    outlier_count = int(((clean < (q1 - 1.5 * iqr)) | (clean > (q3 + 1.5 * iqr))).sum())
             col_info["stats"] = {
                 "min": round(float(clean.min()), 4) if len(clean) else None,
                 "max": round(float(clean.max()), 4) if len(clean) else None,
                 "mean": round(float(clean.mean()), 4) if len(clean) else None,
                 "median": round(float(clean.median()), 4) if len(clean) else None,
                 "std": round(float(clean.std()), 4) if len(clean) > 1 else 0.0,
+                "outlier_count": outlier_count,
             }
         else:
             top_counts = series.astype(str).value_counts().head(10).to_dict()
@@ -229,6 +240,45 @@ def profile_dataframe(df: pd.DataFrame) -> dict[str, Any]:
         "columns": column_profiles,
         "correlation_matrix": corr_matrix,
     }
+
+
+def build_metadata_warnings(
+    profile: dict[str, Any],
+    column_overrides: dict[str, str],
+) -> list[str]:
+    """Generate warnings for metadata review (identifiers, missingness, cardinality)."""
+    warnings_list: list[str] = []
+    cols = [c["name"] for c in profile.get("columns", [])]
+    id_cols = [c for c in cols if column_overrides.get(c) == "id"]
+    modeling_cols = [c for c in cols if c not in id_cols]
+
+    if cols and len(id_cols) == len(cols):
+        warnings_list.append("All columns are classified as identifiers; no modeling columns remain.")
+    elif not modeling_cols:
+        warnings_list.append("No useful modeling columns remain after identifier exclusion.")
+
+    sens = profile.get("sensitive_candidates", [])
+    if sens:
+        warnings_list.append(f"Potential sensitive columns detected: {', '.join(sens)}.")
+
+    if profile.get("missing_pct", 0) > 20:
+        warnings_list.append(
+            f"Dataset has excessive missing values ({profile['missing_pct']}% of all cells)."
+        )
+
+    row_count = max(profile.get("row_count", 0), 1)
+    for col_info in profile.get("columns", []):
+        col_name = col_info["name"]
+        if (
+            column_overrides.get(col_name, col_info["detected_sdtype"]) == "categorical"
+            and row_count >= 20
+            and (col_info["unique_count"] / row_count) > 0.85
+        ):
+            warnings_list.append(
+                f"Categorical column '{col_name}' has suspiciously high cardinality ({col_info['unique_count']} unique)."
+            )
+
+    return warnings_list
 
 
 def build_sdv_metadata(

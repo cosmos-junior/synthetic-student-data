@@ -2,7 +2,12 @@
 
 from django.contrib import admin
 
-from .models import AuditLog, EvaluationResult, GenerationJob, InstitutionalDataset
+from .models import AuditLog, EvaluationResult, GenerationJob, InstitutionalDataset, Workspace
+
+
+@admin.register(Workspace)
+class WorkspaceAdmin(admin.ModelAdmin):
+    list_display = ("name", "owner", "created_at")
 
 
 @admin.register(InstitutionalDataset)

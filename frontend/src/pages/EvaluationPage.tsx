@@ -1,24 +1,26 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { RefreshCw } from "lucide-react";
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { listEvaluations, runEvaluations } from "../api";
+import { listDatasets, listJobs } from "../api";
 
 export function EvaluationPage({ token }: { token: string }) {
-  const queryClient = useQueryClient();
-  const { data: results = [], isLoading } = useQuery({
-    queryKey: ["evaluations"],
-    queryFn: () => listEvaluations(token),
+  const [selectedDataset, setSelectedDataset] = useState<string>("all");
+  const { data: datasets = [] } = useQuery({ queryKey: ["datasets", ""], queryFn: () => listDatasets(token) });
+  const { data: jobs = [], isLoading } = useQuery({ queryKey: ["jobs"], queryFn: () => listJobs(token) });
+
+  const completedJobs = jobs.filter((j) => {
+    if (j.status !== "completed" || !j.evaluation_json?.fidelity) return false;
+    if (selectedDataset === "all") return true;
+    if (selectedDataset === "builtin") return j.dataset === null;
+    return j.dataset === selectedDataset;
   });
 
-  const runMutation = useMutation({
-    mutationFn: () => runEvaluations(token),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["evaluations"] });
-      void queryClient.invalidateQueries({ queryKey: ["dashboard-summary"] });
-    },
-  });
-
-  const synthResults = results.filter((r) => r.model_name !== "Real Baseline (TRTR)");
+  const chartData = completedJobs.map((j) => ({
+    label: `${j.model_type_display} (${j.id.slice(0, 6)})`,
+    quality_overall: j.evaluation_json.fidelity?.quality_overall ?? 0,
+    column_shapes: j.evaluation_json.fidelity?.column_shapes ?? 0,
+    column_pair_trends: j.evaluation_json.fidelity?.column_pair_trends ?? 0,
+  }));
 
   return (
     <div className="space-y-6">
@@ -26,28 +28,32 @@ export function EvaluationPage({ token }: { token: string }) {
         <div>
           <h1 className="text-2xl font-bold text-slate-900">Statistical Fidelity Evaluation</h1>
           <p className="text-sm text-slate-500">
-            SDMetrics QualityReport &amp; DiagnosticReport comparing synthetic models against real training data.
+            Experiment-scoped SDMetrics fidelity and Wasserstein distance results for your selected dataset.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => runMutation.mutate()}
-          disabled={runMutation.isPending}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
+        <select
+          value={selectedDataset}
+          onChange={(e) => setSelectedDataset(e.target.value)}
+          className="px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
         >
-          <RefreshCw className={`w-4 h-4 ${runMutation.isPending ? "animate-spin" : ""}`} />
-          {runMutation.isPending ? "Running Benchmarks..." : "Run / Refresh Evaluation"}
-        </button>
+          <option value="all">All Your Completed Experiments</option>
+          <option value="builtin">Built-in Student Academic Dataset</option>
+          {datasets.map((d) => (
+            <option key={d.id} value={d.id}>
+              {d.name} ({d.row_count} rows)
+            </option>
+          ))}
+        </select>
       </div>
 
-      {synthResults.length > 0 && (
+      {chartData.length > 0 && (
         <section className="bg-white rounded-xl border border-slate-200 p-5">
           <h2 className="text-base font-semibold text-slate-900 mb-4">Fidelity Comparison (Higher = Better)</h2>
           <div className="h-72">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={synthResults}>
+              <BarChart data={chartData}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                <XAxis dataKey="model_name" tick={{ fontSize: 12 }} />
+                <XAxis dataKey="label" tick={{ fontSize: 11 }} />
                 <YAxis domain={[0, 1]} tick={{ fontSize: 12 }} />
                 <Tooltip />
                 <Legend />
@@ -62,41 +68,48 @@ export function EvaluationPage({ token }: { token: string }) {
 
       <section className="bg-white rounded-xl border border-slate-200 overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="bg-slate-50 border-b border-slate-200 text-xs uppercase text-slate-500">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase">
               <tr>
-                <th className="px-4 py-3">Model</th>
+                <th className="px-4 py-3">Experiment / Model</th>
+                <th className="px-4 py-3">Dataset</th>
                 <th className="px-4 py-3">Overall Quality</th>
                 <th className="px-4 py-3">Column Shapes</th>
                 <th className="px-4 py-3">Pair Trends</th>
                 <th className="px-4 py-3">Data Validity</th>
-                <th className="px-4 py-3">Data Structure</th>
+                <th className="px-4 py-3">Wasserstein Dist.</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {isLoading ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-6 text-slate-500">
-                    Loading evaluation metrics...
+                  <td colSpan={7} className="px-4 py-6 text-slate-500">
+                    Loading experiment evaluations...
                   </td>
                 </tr>
-              ) : results.length === 0 ? (
+              ) : completedJobs.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-6 text-slate-500">
-                    No evaluation results yet. Click "Run / Refresh Evaluation" above.
+                  <td colSpan={7} className="px-4 py-6 text-slate-500">
+                    No completed experiments found for this dataset selection. Run an experiment in Generate Synthetic.
                   </td>
                 </tr>
               ) : (
-                results.map((r) => (
-                  <tr key={r.id}>
-                    <td className="px-4 py-3 font-semibold text-slate-900">{r.model_name}</td>
-                    <td className="px-4 py-3">{r.quality_overall.toFixed(4)}</td>
-                    <td className="px-4 py-3">{r.column_shapes.toFixed(4)}</td>
-                    <td className="px-4 py-3">{r.column_pair_trends.toFixed(4)}</td>
-                    <td className="px-4 py-3">{r.data_validity.toFixed(4)}</td>
-                    <td className="px-4 py-3">{r.data_structure.toFixed(4)}</td>
-                  </tr>
-                ))
+                completedJobs.map((j) => {
+                  const f = j.evaluation_json.fidelity ?? {};
+                  return (
+                    <tr key={j.id}>
+                      <td className="px-4 py-3 font-semibold text-slate-900">
+                        {j.model_type_display} <span className="text-slate-400">({j.id.slice(0, 6)})</span>
+                      </td>
+                      <td className="px-4 py-3 text-slate-600">{j.dataset_name}</td>
+                      <td className="px-4 py-3">{f.quality_overall?.toFixed(4) ?? "—"}</td>
+                      <td className="px-4 py-3">{f.column_shapes?.toFixed(4) ?? "—"}</td>
+                      <td className="px-4 py-3">{f.column_pair_trends?.toFixed(4) ?? "—"}</td>
+                      <td className="px-4 py-3">{f.data_validity?.toFixed(4) ?? "—"}</td>
+                      <td className="px-4 py-3">{f.wasserstein_mean?.toFixed(4) ?? "—"}</td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

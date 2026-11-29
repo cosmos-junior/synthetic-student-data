@@ -1,35 +1,125 @@
-"""DRF serializers for auth, institutional datasets, experiments, and evaluations."""
+"""DRF serializers for auth, workspaces, datasets, experiments, and evaluations."""
 
-from django.contrib.auth import get_user_model
+from django.contrib.auth import authenticate, get_user_model
+from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
 
-from .models import AuditLog, EvaluationResult, GenerationJob, InstitutionalDataset
+from .models import AuditLog, EvaluationResult, GenerationJob, InstitutionalDataset, Workspace
 
 User = get_user_model()
 
 
 class RegisterSerializer(serializers.ModelSerializer):
-    """Registers a new researcher user account."""
+    """Registers a new researcher account with full name, unique email, and password confirmation."""
 
+    full_name = serializers.CharField(max_length=150, required=False, allow_blank=True, write_only=True)
+    email = serializers.EmailField(required=True)
     password = serializers.CharField(write_only=True, min_length=8)
+    confirm_password = serializers.CharField(write_only=True)
+    terms_accepted = serializers.BooleanField(write_only=True)
 
     class Meta:
         model = User
-        fields = ["id", "username", "email", "password"]
+        fields = ["id", "full_name", "username", "email", "password", "confirm_password", "terms_accepted"]
 
-    def create(self, validated_data):
+    def validate_email(self, value: str) -> str:
+        normalized = value.strip().lower()
+        if User.objects.filter(email__iexact=normalized).exists():
+            raise serializers.ValidationError("An account with this email address already exists.")
+        return normalized
+
+    def validate_password(self, value: str) -> str:
+        validate_password(value)
+        return value
+
+    def validate(self, attrs: dict) -> dict:
+        if attrs.get("password") != attrs.get("confirm_password"):
+            raise serializers.ValidationError({"confirm_password": "Passwords do not match."})
+        if not attrs.get("terms_accepted"):
+            raise serializers.ValidationError({"terms_accepted": "You must accept the terms and privacy notice."})
+        return attrs
+
+    def create(self, validated_data: dict):
+        full_name = validated_data.pop("full_name", "").strip()
+        validated_data.pop("confirm_password", None)
+        validated_data.pop("terms_accepted", None)
+        parts = full_name.split(None, 1) if full_name else []
+        first_name = parts[0] if parts else ""
+        last_name = parts[1] if len(parts) > 1 else ""
+
         return User.objects.create_user(
             username=validated_data["username"],
-            email=validated_data.get("email", ""),
+            email=validated_data["email"],
             password=validated_data["password"],
+            first_name=first_name,
+            last_name=last_name,
         )
 
 
+class LoginSerializer(serializers.Serializer):
+    """Authenticates a user via username or email and password."""
+
+    identifier = serializers.CharField(required=False)
+    username = serializers.CharField(required=False)
+    password = serializers.CharField(write_only=True)
+    remember_me = serializers.BooleanField(required=False, default=True)
+
+    def validate(self, attrs: dict) -> dict:
+        ident = (attrs.get("identifier") or attrs.get("username") or "").strip()
+        password = attrs.get("password", "")
+        if not ident or not password:
+            raise serializers.ValidationError("Username/email and password are required.")
+
+        lookup_username = ident
+        if "@" in ident:
+            matched = User.objects.filter(email__iexact=ident).first()
+            if matched:
+                lookup_username = matched.username
+
+        user = authenticate(username=lookup_username, password=password)
+        if not user:
+            raise serializers.ValidationError("Invalid username/email or password.")
+        if not user.is_active:
+            raise serializers.ValidationError("This account is inactive.")
+        attrs["user"] = user
+        return attrs
+
+
+class ChangePasswordSerializer(serializers.Serializer):
+    current_password = serializers.CharField(write_only=True)
+    new_password = serializers.CharField(write_only=True, min_length=8)
+    confirm_password = serializers.CharField(write_only=True)
+
+    def validate(self, attrs: dict) -> dict:
+        user = self.context["request"].user
+        if not user.check_password(attrs["current_password"]):
+            raise serializers.ValidationError({"current_password": "Current password is incorrect."})
+        if attrs["new_password"] != attrs["confirm_password"]:
+            raise serializers.ValidationError({"confirm_password": "New passwords do not match."})
+        validate_password(attrs["new_password"], user=user)
+        return attrs
+
+
 class UserProfileSerializer(serializers.ModelSerializer):
+    full_name = serializers.SerializerMethodField()
+
     class Meta:
         model = User
-        fields = ["id", "username", "email", "is_staff", "date_joined"]
+        fields = ["id", "username", "email", "full_name", "is_staff", "date_joined"]
         read_only_fields = fields
+
+    def get_full_name(self, obj) -> str:
+        return f"{obj.first_name} {obj.last_name}".strip()
+
+
+class WorkspaceSerializer(serializers.ModelSerializer):
+    dataset_count = serializers.IntegerField(source="datasets.count", read_only=True)
+    experiment_count = serializers.IntegerField(source="experiments.count", read_only=True)
+
+    class Meta:
+        model = Workspace
+        fields = ["id", "name", "description", "dataset_count", "experiment_count", "created_at"]
+        read_only_fields = ["id", "dataset_count", "experiment_count", "created_at"]
 
 
 class InstitutionalDatasetSerializer(serializers.ModelSerializer):
@@ -40,6 +130,7 @@ class InstitutionalDatasetSerializer(serializers.ModelSerializer):
         model = InstitutionalDataset
         fields = [
             "id",
+            "workspace",
             "name",
             "description",
             "category",
@@ -53,6 +144,8 @@ class InstitutionalDatasetSerializer(serializers.ModelSerializer):
             "profile_json",
             "metadata_json",
             "column_overrides",
+            "preprocessing_config",
+            "metadata_version",
             "metadata_confirmed",
             "validation_warnings",
             "owner_username",
@@ -64,6 +157,7 @@ class InstitutionalDatasetSerializer(serializers.ModelSerializer):
 
 class MetadataConfirmSerializer(serializers.Serializer):
     column_overrides = serializers.DictField(child=serializers.CharField())
+    preprocessing_config = serializers.DictField(required=False, default=dict)
 
 
 class GenerationJobCreateSerializer(serializers.ModelSerializer):
@@ -74,12 +168,18 @@ class GenerationJobCreateSerializer(serializers.ModelSerializer):
         required=False,
         allow_null=True,
     )
+    workspace = serializers.PrimaryKeyRelatedField(
+        queryset=Workspace.objects.all(),
+        required=False,
+        allow_null=True,
+    )
     random_seed = serializers.IntegerField(required=False, default=42)
     model_config = serializers.JSONField(required=False, default=dict)
 
     class Meta:
         model = GenerationJob
         fields = [
+            "workspace",
             "dataset",
             "model_type",
             "num_rows",
@@ -104,6 +204,9 @@ class GenerationJobCreateSerializer(serializers.ModelSerializer):
         dataset = attrs.get("dataset")
         if dataset and request and not request.user.is_staff and dataset.owner != request.user:
             raise serializers.ValidationError({"dataset": "You do not have access to this dataset."})
+        workspace = attrs.get("workspace")
+        if workspace and request and not request.user.is_staff and workspace.owner != request.user:
+            raise serializers.ValidationError({"workspace": "You do not have access to this workspace."})
 
         model_type = attrs.get("model_type")
         batch_size = attrs.get("batch_size", 500)
@@ -121,15 +224,20 @@ class GenerationJobSerializer(serializers.ModelSerializer):
 
     model_type_display = serializers.CharField(source="get_model_type_display", read_only=True)
     created_by_username = serializers.CharField(source="created_by.username", read_only=True)
-    dataset_name = serializers.CharField(source="dataset.name", read_only=True, default="Built-in Student Training Data")
+    dataset_name = serializers.CharField(
+        source="dataset.name", read_only=True, default="Built-in Student Training Data"
+    )
 
     class Meta:
         model = GenerationJob
         fields = [
             "id",
+            "workspace",
             "dataset",
             "dataset_name",
             "dataset_fingerprint",
+            "metadata_version",
+            "preprocessing_decisions",
             "model_type",
             "model_type_display",
             "num_rows",

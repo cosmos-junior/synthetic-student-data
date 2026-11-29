@@ -168,6 +168,7 @@ backend/media/
 outputs/jobs/
 frontend/node_modules/
 frontend/dist/
+*.tsbuildinfo
 
 # Conda environments
 conda-meta/

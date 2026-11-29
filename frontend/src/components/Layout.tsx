@@ -27,7 +27,7 @@ interface LayoutProps {
 }
 
 const NAV_ITEMS = [
-  { to: "/", label: "Overview", icon: LayoutDashboard },
+  { to: "/dashboard", label: "Overview", icon: LayoutDashboard },
   { to: "/datasets", label: "Datasets", icon: Database },
   { to: "/upload", label: "Upload Dataset", icon: Upload },
   { to: "/explorer", label: "Dataset Explorer", icon: TableProperties },

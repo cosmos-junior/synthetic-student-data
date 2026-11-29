@@ -71,7 +71,7 @@ cd frontend && npm run build
 ```
 
 ## Data Protection & Limitations
-- Direct identifiers (`student_id`, etc.) are excluded from synthesizer training and regenerated synthetically (`IN1700001`–`IN1700500` for student records).
+- Direct identifiers (`student_id`, etc.) are excluded from synthesizer training and regenerated synthetically (`IN700001`–`IN700500` for student records).
 - Exported CSVs are neutralized against CSV formula injection.
 - Uploaded institutional CSVs are stored privately on disk and filtered per-user (`owner=request.user` / `created_by=request.user`).
 - **Privacy disclaimer:** `NewRowSynthesis`, `DCRBaselineProtection`, `DisclosureProtection`, and nearest-neighbor DCR are empirical privacy-risk indicators, **not** formal Differential Privacy ($\epsilon, \delta$) guarantees.

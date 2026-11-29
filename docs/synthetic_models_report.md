@@ -11,7 +11,7 @@
 All three models share a unified schema, metadata configuration, generation pipeline, deterministic post-processing, and validation suite.
 
 ### 1.1 Schema & Domain Constraints (`src/synthetic_data/schema.py`)
-- **Identifier column:** `student_id` (excluded from model training; generated post-sampling as `IN1700001`–`IN1700500`)
+- **Identifier column:** `student_id` (excluded from model training; generated post-sampling as `IN700001`–`IN700500`)
 - **Numeric columns & bounds:**
   - `age`: `[17, 35]` (whole numbers)
   - `year_of_study`: `[1, 4]` (whole numbers, modeled as `ordinal`)
@@ -42,7 +42,7 @@ All three models share a unified schema, metadata configuration, generation pipe
 4. Sample `num_rows=500` records (`synthesizer.sample(num_rows=500)`), unwrapping the `"student_records"` DataFrame from the returned dictionary.
 5. **Post-processing derived columns:** Recompute `final_score`, `grade`, and `academic_status` deterministically from `coursework_score` and `exam_score`.
    - *Why:* Statistical synthesizers sample all columns jointly with noise, which initially caused `final_score`, `grade`, and `academic_status` to violate the exact academic formulas. Post-processing guarantees 100% domain consistency.
-6. Insert synthetic `student_id` values (`IN1700001`–`IN1700500`).
+6. Insert synthetic `student_id` values (`IN700001`–`IN700500`).
 7. Save to `outputs/<model>_synthetic.csv` and run `validate_student_data(...)` (`src/synthetic_data/validation.py`).
 
 ---
