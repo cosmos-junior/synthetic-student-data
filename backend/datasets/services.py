@@ -346,58 +346,6 @@ def execute_generation_job(job: GenerationJob) -> GenerationJob:
         numeric_cols = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
         numeric_summary = df[numeric_cols].agg(["mean", "std", "min", "max"]).round(2).to_dict() if numeric_cols else {}
 
-        if _check_cancelled(job):
-            return job
-
-        job.status = GenerationJob.Status.EVALUATING
-        job.save(update_fields=["status"])
-
-        eval_real = model_df
-        eval_synth = df.drop(columns=id_cols, errors="ignore")
-        eval_meta = (metadata or build_sdv_metadata(eval_real, table_name=table_name)).to_dict()
-
-        fidelity = evaluate_statistical_fidelity(eval_real, eval_synth, eval_meta, table_name=table_name)
-        wasserstein_mean = _compute_wasserstein_summary(eval_real, eval_synth)
-        if wasserstein_mean is not None:
-            fidelity["wasserstein_mean"] = wasserstein_mean
-
-        privacy = evaluate_privacy_risk(eval_real, eval_synth, eval_meta, table_name=table_name)
-
-        ml_utility = {}
-        target_col = (job.model_config or {}).get("target_column") or (
-            "academic_status" if is_student_case and "academic_status" in eval_real.columns else None
-        )
-        reg_col = (job.model_config or {}).get("regression_target") or (
-            "final_score" if is_student_case and "final_score" in eval_real.columns else None
-        )
-        if target_col and target_col in eval_real.columns and len(eval_real) >= 30:
-            set_reproducible_seed(job.random_seed)
-            stratify_col = eval_real[target_col] if eval_real[target_col].value_counts().min() >= 2 else None
-            r_train, r_test = train_test_split(
-                eval_real, test_size=0.2, random_state=job.random_seed, stratify=stratify_col
-            )
-            holdout_synth = _build_synthesizer_factory(job)(
-                build_sdv_metadata(r_train, table_name=table_name)
-            )
-            holdout_synth.fit({table_name: r_train})
-            sampled = holdout_synth.sample(num_rows=len(r_train))
-            split_df = sampled[table_name] if isinstance(sampled, dict) else sampled
-            if is_student_case:
-                split_df = apply_student_post_processing(split_df)
-            feat_cols = [c for c in eval_real.columns if c not in {target_col, reg_col, "grade", "exam_score"}]
-            ml_utility = {
-                "target_column": target_col,
-                "regression_target": reg_col,
-                "trtr": evaluate_ml_utility(
-                    r_train, r_test, target_column=target_col, regression_target=reg_col, features=feat_cols
-                ),
-                "tstr": evaluate_ml_utility(
-                    split_df, r_test, target_column=target_col, regression_target=reg_col, features=feat_cols
-                ),
-            }
-
-        suitability = build_suitability_assessment(fidelity, privacy, ml_utility)
-
         job.output_file = relative_output
         job.validation_passed = len(errors) == 0
         job.validation_errors = errors
@@ -410,12 +358,67 @@ def execute_generation_job(job: GenerationJob) -> GenerationJob:
         if "programme" in df.columns:
             job.summary_stats["programme_counts"] = df["programme"].value_counts().to_dict()
 
-        job.evaluation_json = {
-            "fidelity": fidelity,
-            "privacy": privacy,
-            "ml_utility": ml_utility,
-            "suitability_assessment": suitability,
-        }
+        if _check_cancelled(job):
+            return job
+
+        job.status = GenerationJob.Status.EVALUATING
+        job.save(update_fields=["status", "output_file", "validation_passed", "validation_errors", "summary_stats"])
+
+        try:
+            eval_real = model_df
+            eval_synth = df.drop(columns=id_cols, errors="ignore")
+            eval_meta = (metadata or build_sdv_metadata(eval_real, table_name=table_name)).to_dict()
+
+            fidelity = evaluate_statistical_fidelity(eval_real, eval_synth, eval_meta, table_name=table_name)
+            wasserstein_mean = _compute_wasserstein_summary(eval_real, eval_synth)
+            if wasserstein_mean is not None:
+                fidelity["wasserstein_mean"] = wasserstein_mean
+
+            privacy = evaluate_privacy_risk(eval_real, eval_synth, eval_meta, table_name=table_name)
+
+            ml_utility = {}
+            target_col = (job.model_config or {}).get("target_column") or (
+                "academic_status" if is_student_case and "academic_status" in eval_real.columns else None
+            )
+            reg_col = (job.model_config or {}).get("regression_target") or (
+                "final_score" if is_student_case and "final_score" in eval_real.columns else None
+            )
+            if target_col and target_col in eval_real.columns and len(eval_real) >= 30:
+                set_reproducible_seed(job.random_seed)
+                stratify_col = eval_real[target_col] if eval_real[target_col].value_counts().min() >= 2 else None
+                r_train, r_test = train_test_split(
+                    eval_real, test_size=0.2, random_state=job.random_seed, stratify=stratify_col
+                )
+                holdout_synth = _build_synthesizer_factory(job)(
+                    build_sdv_metadata(r_train, table_name=table_name)
+                )
+                holdout_synth.fit({table_name: r_train})
+                sampled = holdout_synth.sample(num_rows=len(r_train))
+                split_df = sampled[table_name] if isinstance(sampled, dict) else sampled
+                if is_student_case:
+                    split_df = apply_student_post_processing(split_df)
+                feat_cols = [c for c in eval_real.columns if c not in {target_col, reg_col, "grade", "exam_score"}]
+                ml_utility = {
+                    "target_column": target_col,
+                    "regression_target": reg_col,
+                    "trtr": evaluate_ml_utility(
+                        r_train, r_test, target_column=target_col, regression_target=reg_col, features=feat_cols
+                    ),
+                    "tstr": evaluate_ml_utility(
+                        split_df, r_test, target_column=target_col, regression_target=reg_col, features=feat_cols
+                    ),
+                }
+
+            suitability = build_suitability_assessment(fidelity, privacy, ml_utility)
+            job.evaluation_json = {
+                "fidelity": fidelity,
+                "privacy": privacy,
+                "ml_utility": ml_utility,
+                "suitability_assessment": suitability,
+            }
+        except Exception as eval_exc:
+            job.evaluation_json = {"evaluation_error": str(eval_exc)}
+
         job.status = GenerationJob.Status.COMPLETED
         job.completed_at = timezone.now()
         job.duration_seconds = round(time.perf_counter() - started, 2)

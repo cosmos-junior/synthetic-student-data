@@ -238,26 +238,42 @@ export function GeneratePage({ token }: { token: string }) {
               <div key={job.id} className="border border-slate-200 rounded-lg p-4 space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-sm">{job.model_type_display}</span>
-                  <span className="px-2 py-0.5 rounded-full text-xs bg-emerald-50 text-emerald-700 font-medium">
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-xs font-medium ${
+                      job.status === "completed"
+                        ? "bg-emerald-50 text-emerald-700"
+                        : job.status === "failed"
+                        ? "bg-rose-50 text-rose-700"
+                        : "bg-amber-50 text-amber-700"
+                    }`}
+                  >
                     {job.status}
                   </span>
                 </div>
-                <div className="text-xs text-slate-600">
-                  Quality: <strong>{job.evaluation_json?.fidelity?.quality_overall ?? "—"}</strong> · Duration:{" "}
-                  {job.duration_seconds ?? 0}s
-                </div>
+                {job.status === "failed" ? (
+                  <div className="text-xs text-rose-700 bg-rose-50 p-2 rounded">
+                    {job.error_message || "Generation failed."}
+                  </div>
+                ) : (
+                  <div className="text-xs text-slate-600">
+                    Quality: <strong>{job.evaluation_json?.fidelity?.quality_overall ?? "—"}</strong> · Duration:{" "}
+                    {job.duration_seconds ?? 0}s
+                  </div>
+                )}
                 <div className="flex gap-2 pt-1">
                   <button
                     type="button"
+                    disabled={job.status !== "completed"}
                     onClick={() => void downloadJobCsv(token, job.id, `${job.model_type}_${job.num_rows}.csv`)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-teal-600 text-white text-xs font-medium cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-teal-600 text-white text-xs font-medium disabled:opacity-50 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" /> CSV
                   </button>
                   <button
                     type="button"
+                    disabled={job.status !== "completed"}
                     onClick={async () => setPreview(await previewJob(token, job.id, 10))}
-                    className="px-2.5 py-1 rounded border border-slate-200 text-xs font-medium text-slate-700 cursor-pointer"
+                    className="px-2.5 py-1 rounded border border-slate-200 text-xs font-medium text-slate-700 disabled:opacity-50 cursor-pointer"
                   >
                     Preview
                   </button>

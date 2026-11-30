@@ -432,11 +432,18 @@ class GenerationJobViewSet(viewsets.ModelViewSet):
         job = self.get_object()
         if job.status != GenerationJob.Status.COMPLETED or not job.output_file:
             return Response(
-                {"detail": "Dataset is not available for preview."},
+                {
+                    "detail": f"Dataset is not available for preview (status: {job.status}). {job.error_message}".strip()
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        limit = min(int(request.query_params.get("limit", 10)), 100)
         file_path = settings.PROJECT_ROOT / job.output_file
+        if not file_path.exists():
+            return Response(
+                {"detail": "Generated CSV file could not be found on disk."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        limit = min(int(request.query_params.get("limit", 10)), 100)
         df = pd.read_csv(file_path)
         return Response(
             {
@@ -452,10 +459,17 @@ class GenerationJobViewSet(viewsets.ModelViewSet):
         job = self.get_object()
         if job.status != GenerationJob.Status.COMPLETED or not job.output_file:
             return Response(
-                {"detail": "Dataset is not available for download."},
+                {
+                    "detail": f"Dataset is not available for download (status: {job.status}). {job.error_message}".strip()
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
         file_path = settings.PROJECT_ROOT / job.output_file
+        if not file_path.exists():
+            return Response(
+                {"detail": "Generated CSV file could not be found on disk."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
         log_audit_event(request.user, "download_dataset", "GenerationJob", str(job.id))
         return FileResponse(
             open(file_path, "rb"),

@@ -1,6 +1,7 @@
 """API, auth, workspace, upload, profiling, and workflow tests for the datasets backend."""
 
 from pathlib import Path
+from unittest.mock import patch
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -237,3 +238,115 @@ class DatasetAPITests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(len(response.data), 1)
         self.assertEqual(response.data[0]["model_name"], "Gaussian Copula")
+
+    def test_batch_generation_generic_dataset_no_ids_preview_and_download(self):
+        self.client.force_authenticate(user=self.user)
+        csv_content = (
+            b"gender,math score,reading score,writing score\n"
+            b"female,72,72,74\n"
+            b"male,69,90,88\n"
+            b"female,90,95,93\n"
+            b"male,47,57,44\n"
+            b"female,76,78,75\n"
+            b"male,71,83,78\n"
+            b"female,88,95,92\n"
+            b"male,40,43,39\n"
+            b"male,64,64,67\n"
+            b"female,38,60,50\n"
+            b"male,58,54,52\n"
+            b"female,65,81,73\n"
+        )
+        upload = SimpleUploadedFile("generic_scores.csv", csv_content, content_type="text/csv")
+        ds_resp = self.client.post(
+            reverse("institutional-dataset-list"),
+            {
+                "file": upload,
+                "name": "Generic Scores",
+                "category": "institutional_generic",
+                "authorization_confirmed": "true",
+            },
+            format="multipart",
+        )
+        self.assertEqual(ds_resp.status_code, status.HTTP_201_CREATED)
+        dataset_id = ds_resp.data["id"]
+
+        # Exclude gender, leaving only 3 numeric columns and zero identifier columns
+        self.assertEqual(
+            self.client.post(
+                reverse("institutional-dataset-confirm-metadata", args=[dataset_id]),
+                {
+                    "column_overrides": {
+                        "gender": "categorical",
+                        "math score": "numerical",
+                        "reading score": "numerical",
+                        "writing score": "numerical",
+                    },
+                    "preprocessing_config": {
+                        "missing_strategy": "keep",
+                        "excluded_columns": ["gender"],
+                    },
+                },
+                format="json",
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+
+        batch_resp = self.client.post(
+            reverse("generation-job-batch"),
+            {
+                "dataset": dataset_id,
+                "model_types": ["gaussian_copula", "tvae"],
+                "num_rows": 15,
+                "epochs": 5,
+                "batch_size": 10,
+            },
+            format="json",
+        )
+        self.assertEqual(batch_resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(len(batch_resp.data), 2)
+
+        for job_data in batch_resp.data:
+            job_id = job_data["id"]
+            self.assertEqual(job_data["status"], "completed")
+            self.assertIn(job_id, job_data["output_file"])
+
+            prev_resp = self.client.get(reverse("generation-job-preview", args=[job_id]), {"limit": 5})
+            self.assertEqual(prev_resp.status_code, status.HTTP_200_OK)
+            self.assertNotIn("student_id", prev_resp.data["columns"])
+            self.assertEqual(prev_resp.data["columns"], ["math score", "reading score", "writing score"])
+
+            dl_resp = self.client.get(reverse("generation-job-download", args=[job_id]))
+            self.assertEqual(dl_resp.status_code, status.HTTP_200_OK)
+            dl_resp.close()
+
+            job_obj = GenerationJob.objects.get(id=job_id)
+            out_path = Path(settings.PROJECT_ROOT) / job_obj.output_file
+            if out_path.exists():
+                out_path.unlink()
+
+        self.client.delete(reverse("institutional-dataset-detail", args=[dataset_id]))
+
+    def test_evaluation_error_does_not_mark_generated_job_failed(self):
+        self.client.force_authenticate(user=self.user)
+        with patch("datasets.services.evaluate_statistical_fidelity", side_effect=RuntimeError("Eval boom")):
+            resp = self.client.post(
+                reverse("generation-job-list"),
+                {"model_type": "gaussian_copula", "num_rows": 20},
+                format="json",
+            )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(resp.data["status"], "completed")
+        self.assertEqual(resp.data["evaluation_json"]["evaluation_error"], "Eval boom")
+
+        job_id = resp.data["id"]
+        prev_resp = self.client.get(reverse("generation-job-preview", args=[job_id]))
+        self.assertEqual(prev_resp.status_code, status.HTTP_200_OK)
+
+        dl_resp = self.client.get(reverse("generation-job-download", args=[job_id]))
+        self.assertEqual(dl_resp.status_code, status.HTTP_200_OK)
+        dl_resp.close()
+
+        job_obj = GenerationJob.objects.get(id=job_id)
+        out_path = Path(settings.PROJECT_ROOT) / job_obj.output_file
+        if out_path.exists():
+            out_path.unlink()

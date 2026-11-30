@@ -73,7 +73,7 @@ def run_synthesizer_pipeline(
         input_file = project_root / "data" / "processed" / "student_training_data.csv"
         training_data = pd.read_csv(input_file)
 
-    id_cols = identifier_columns or ["student_id"]
+    id_cols = ["student_id"] if identifier_columns is None else list(identifier_columns)
     cols_to_drop = [c for c in id_cols if c in training_data.columns]
     model_training_df = training_data.drop(columns=cols_to_drop) if cols_to_drop else training_data.copy()
 
