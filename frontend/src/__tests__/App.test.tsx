@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import App from "../App";
 import { LoginPage } from "../pages/LoginPage";
+import { MlUtilityPage } from "../pages/MlUtilityPage";
 import { RegisterPage } from "../pages/RegisterPage";
 
 function renderWithQuery(ui: React.ReactElement) {
@@ -68,6 +69,86 @@ describe("Authentication & Protected Routing", () => {
     fireEvent.click(screen.getByRole("button", { name: /Create Account/i }));
     await waitFor(() => {
       expect(screen.getByText(/Passwords do not match/i)).toBeInTheDocument();
+    });
+  });
+
+  it("renders ML Utility target selector and persisted TRTR vs TSTR results", async () => {
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/datasets/")) {
+        return Promise.resolve(
+          new Response(JSON.stringify([{ id: "ds-1", name: "StudentsPerformance", row_count: 1000 }]), {
+            status: 200,
+          })
+        );
+      }
+      if (url.includes("/jobs/")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              {
+                id: "job-1",
+                dataset: "ds-1",
+                model_type_display: "Gaussian Copula",
+                status: "completed",
+              },
+            ]),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.includes("/ml-utility/targets/")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              dataset_id: "ds-1",
+              targets: [{ column: "math score", task_type: "regression", unique_count: 80, dtype: "int64" }],
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.includes("/ml-utility/")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              {
+                id: "ev-1",
+                dataset: "ds-1",
+                dataset_name: "StudentsPerformance",
+                dataset_version: 1,
+                generation_job: "job-1",
+                model_name: "Gaussian Copula",
+                target_column: "math score",
+                task_type: "regression",
+                algorithm: "random_forest",
+                test_size: 0.2,
+                random_seed: 42,
+                trtr_metrics: { r2: 0.81, rmse: 6.2, mae: 4.9 },
+                tstr_metrics: { r2: 0.78, rmse: 6.8, mae: 5.3 },
+                status: "completed",
+                error_message: "",
+                created_at: "2026-11-30T10:00:00Z",
+                completed_at: "2026-11-30T10:00:05Z",
+              },
+            ]),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response("[]", { status: 200 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(
+      <MemoryRouter>
+        <MlUtilityPage token="test-token" />
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/R²=0.81/)).toBeInTheDocument();
+      expect(screen.getByText(/R²=0.78/)).toBeInTheDocument();
     });
   });
 });

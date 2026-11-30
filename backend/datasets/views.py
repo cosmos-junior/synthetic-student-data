@@ -15,7 +15,14 @@ from rest_framework.views import APIView
 
 from src.synthetic_data.profiling import build_metadata_warnings, build_sdv_metadata
 
-from .models import AuditLog, EvaluationResult, GenerationJob, InstitutionalDataset, Workspace
+from .models import (
+    AuditLog,
+    EvaluationResult,
+    GenerationJob,
+    InstitutionalDataset,
+    MLUtilityEvaluation,
+    Workspace,
+)
 from .serializers import (
     AuditLogSerializer,
     ChangePasswordSerializer,
@@ -25,16 +32,24 @@ from .serializers import (
     InstitutionalDatasetSerializer,
     LoginSerializer,
     MetadataConfirmSerializer,
+    MLUtilityEvaluationSerializer,
+    MLUtilityRunSerializer,
     RegisterSerializer,
     UserProfileSerializer,
     WorkspaceSerializer,
 )
 from .services import (
+    _apply_preprocessing,
     build_experiment_pdf_report,
     ingest_uploaded_dataset,
     log_audit_event,
 )
-from .tasks import run_comparative_evaluation_task, run_generation_experiment_task
+from .tasks import (
+    run_comparative_evaluation_task,
+    run_generation_experiment_task,
+    run_ml_utility_task,
+)
+from src.synthetic_data.evaluate_models import recommend_ml_targets
 
 
 class HealthCheckView(APIView):
@@ -491,6 +506,97 @@ class GenerationJobViewSet(viewsets.ModelViewSet):
         response = HttpResponse(pdf_bytes, content_type="application/pdf")
         response["Content-Disposition"] = f'attachment; filename="experiment_{job.id}_report.pdf"'
         return response
+
+
+class MLUtilityEvaluationListView(APIView):
+    """List persisted ML utility evaluations scoped to the authenticated user."""
+
+    def get(self, request):
+        qs = MLUtilityEvaluation.objects.select_related("dataset", "generation_job").all()
+        if not request.user.is_staff:
+            qs = qs.filter(created_by=request.user)
+        dataset_id = request.query_params.get("dataset")
+        if dataset_id == "builtin":
+            qs = qs.filter(dataset__isnull=True)
+        elif dataset_id:
+            qs = qs.filter(dataset_id=dataset_id)
+        job_id = request.query_params.get("job")
+        if job_id:
+            qs = qs.filter(generation_job_id=job_id)
+        return Response(MLUtilityEvaluationSerializer(qs, many=True).data)
+
+
+class MLUtilityTargetsView(APIView):
+    """Return recommended target variables and task types for a dataset."""
+
+    def get(self, request):
+        dataset_id = request.query_params.get("dataset")
+        if dataset_id and dataset_id != "builtin":
+            qs = InstitutionalDataset.objects.all()
+            if not request.user.is_staff:
+                qs = qs.filter(owner=request.user)
+            dataset = qs.filter(id=dataset_id).first()
+            if not dataset:
+                return Response({"detail": "Dataset not found."}, status=status.HTTP_404_NOT_FOUND)
+            raw_df = pd.read_csv(settings.PROJECT_ROOT / dataset.file_path)
+            df, _ = _apply_preprocessing(raw_df, dataset.preprocessing_config or {})
+            id_cols = [
+                col for col, sdtype in dataset.column_overrides.items() if sdtype == "id"
+            ] or dataset.profile_json.get("identifier_candidates", [])
+            targets = recommend_ml_targets(df, identifier_columns=id_cols)
+            return Response({"dataset_id": str(dataset.id), "targets": targets})
+
+        default_path = settings.PROJECT_ROOT / "data" / "processed" / "student_training_data.csv"
+        df = pd.read_csv(default_path)
+        targets = recommend_ml_targets(df, identifier_columns=["student_id"])
+        return Response({"dataset_id": "builtin", "targets": targets})
+
+
+class MLUtilityRunView(APIView):
+    """Run leak-free TRTR vs TSTR ML utility evaluation for one or more generation jobs."""
+
+    def post(self, request):
+        serializer = MLUtilityRunSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        jobs_qs = GenerationJob.objects.select_related("dataset").filter(id__in=data["job_ids"])
+        if not request.user.is_staff:
+            jobs_qs = jobs_qs.filter(created_by=request.user)
+        jobs = list(jobs_qs)
+        if not jobs:
+            return Response({"detail": "No matching generation jobs found."}, status=status.HTTP_404_NOT_FOUND)
+
+        created_evals = []
+        with transaction.atomic():
+            for job in jobs:
+                ev = MLUtilityEvaluation.objects.create(
+                    dataset=job.dataset,
+                    dataset_version=job.dataset.metadata_version if job.dataset else 1,
+                    generation_job=job,
+                    model_name=job.get_model_type_display(),
+                    target_column=data["target_column"],
+                    task_type=data["task_type"],
+                    algorithm=data["algorithm"],
+                    test_size=data["test_size"],
+                    random_seed=data["random_seed"],
+                    status=MLUtilityEvaluation.Status.PENDING,
+                    created_by=request.user,
+                )
+                created_evals.append(ev)
+                if not settings.CELERY_TASK_ALWAYS_EAGER:
+                    ev_id = str(ev.id)
+                    transaction.on_commit(lambda eid=ev_id: run_ml_utility_task.delay(eid))
+
+        if settings.CELERY_TASK_ALWAYS_EAGER:
+            for ev in created_evals:
+                run_ml_utility_task.delay(str(ev.id))
+                ev.refresh_from_db()
+
+        return Response(
+            MLUtilityEvaluationSerializer(created_evals, many=True).data,
+            status=status.HTTP_201_CREATED,
+        )
 
 
 class EvaluationResultListView(APIView):

@@ -4,7 +4,14 @@ from django.contrib.auth import authenticate, get_user_model
 from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
 
-from .models import AuditLog, EvaluationResult, GenerationJob, InstitutionalDataset, Workspace
+from .models import (
+    AuditLog,
+    EvaluationResult,
+    GenerationJob,
+    InstitutionalDataset,
+    MLUtilityEvaluation,
+    Workspace,
+)
 
 User = get_user_model()
 
@@ -292,6 +299,50 @@ class EvaluationResultSerializer(serializers.ModelSerializer):
             "final_score_rmse",
             "evaluated_at",
         ]
+
+
+class MLUtilityEvaluationSerializer(serializers.ModelSerializer):
+    dataset_name = serializers.CharField(
+        source="dataset.name", read_only=True, default="Built-in Student Training Data"
+    )
+
+    class Meta:
+        model = MLUtilityEvaluation
+        fields = [
+            "id",
+            "dataset",
+            "dataset_name",
+            "dataset_version",
+            "generation_job",
+            "model_name",
+            "target_column",
+            "task_type",
+            "algorithm",
+            "test_size",
+            "random_seed",
+            "trtr_metrics",
+            "tstr_metrics",
+            "status",
+            "error_message",
+            "created_at",
+            "completed_at",
+        ]
+        read_only_fields = fields
+
+
+class MLUtilityRunSerializer(serializers.Serializer):
+    job_ids = serializers.ListField(
+        child=serializers.UUIDField(),
+        min_length=1,
+    )
+    target_column = serializers.CharField(max_length=128)
+    task_type = serializers.ChoiceField(choices=MLUtilityEvaluation.TaskType.choices)
+    algorithm = serializers.ChoiceField(
+        choices=["random_forest", "logistic_regression", "ridge", "gradient_boosting"],
+        default="random_forest",
+    )
+    test_size = serializers.FloatField(default=0.2, min_value=0.1, max_value=0.5)
+    random_seed = serializers.IntegerField(default=42)
 
 
 class AuditLogSerializer(serializers.ModelSerializer):

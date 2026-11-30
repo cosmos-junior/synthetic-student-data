@@ -6,6 +6,8 @@ import type {
   GenerationJobPayload,
   InstitutionalDataset,
   JobPreview,
+  MLTargetRecommendation,
+  MLUtilityEvaluation,
   ModelType,
   UserProfile,
   Workspace,
@@ -232,4 +234,40 @@ export function listEvaluations(token: string): Promise<EvaluationResult[]> {
 
 export function runEvaluations(token: string): Promise<EvaluationResult[]> {
   return request<EvaluationResult[]>("/evaluations/run/", token, { method: "POST" });
+}
+
+export function listMlUtilityEvaluations(
+  token: string,
+  datasetId?: string
+): Promise<MLUtilityEvaluation[]> {
+  const q = datasetId ? `?dataset=${encodeURIComponent(datasetId)}` : "";
+  return request<MLUtilityEvaluation[]>(`/ml-utility/${q}`, token);
+}
+
+export function fetchMlTargetRecommendations(
+  token: string,
+  datasetId?: string
+): Promise<{ dataset_id: string; targets: MLTargetRecommendation[] }> {
+  const q = datasetId ? `?dataset=${encodeURIComponent(datasetId)}` : "";
+  return request<{ dataset_id: string; targets: MLTargetRecommendation[] }>(
+    `/ml-utility/targets/${q}`,
+    token
+  );
+}
+
+export function runMlUtilityEvaluation(
+  token: string,
+  payload: {
+    job_ids: string[];
+    target_column: string;
+    task_type: "classification" | "regression";
+    algorithm: string;
+    random_seed: number;
+    test_size?: number;
+  }
+): Promise<MLUtilityEvaluation[]> {
+  return request<MLUtilityEvaluation[]>("/ml-utility/run/", token, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }

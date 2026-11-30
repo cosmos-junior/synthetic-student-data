@@ -185,6 +185,60 @@ class EvaluationResult(models.Model):
         return f"{self.model_name} (Quality={self.quality_overall:.4f})"
 
 
+class MLUtilityEvaluation(models.Model):
+    """Stores reproducible, leak-free TRTR vs TSTR ML utility evaluation results."""
+
+    class TaskType(models.TextChoices):
+        CLASSIFICATION = "classification", "Classification"
+        REGRESSION = "regression", "Regression"
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        RUNNING = "running", "Running"
+        COMPLETED = "completed", "Completed"
+        FAILED = "failed", "Failed"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    dataset = models.ForeignKey(
+        InstitutionalDataset,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="ml_evaluations",
+    )
+    dataset_version = models.PositiveIntegerField(default=1)
+    generation_job = models.ForeignKey(
+        GenerationJob,
+        on_delete=models.CASCADE,
+        related_name="ml_evaluations",
+    )
+    model_name = models.CharField(max_length=64)
+    target_column = models.CharField(max_length=128)
+    task_type = models.CharField(max_length=24, choices=TaskType.choices)
+    algorithm = models.CharField(max_length=48, default="random_forest")
+    test_size = models.FloatField(default=0.2)
+    random_seed = models.IntegerField(default=42)
+    trtr_metrics = models.JSONField(default=dict, blank=True)
+    tstr_metrics = models.JSONField(default=dict, blank=True)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    error_message = models.TextField(blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="ml_evaluations",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self) -> str:
+        return f"{self.model_name} - {self.target_column} ({self.task_type}) [{self.status}]"
+
+
 class AuditLog(models.Model):
     """Audit trail for dataset uploads, experiments, downloads, and deletions."""
 

@@ -9,7 +9,7 @@ from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from .models import EvaluationResult, GenerationJob, InstitutionalDataset, Workspace
+from .models import EvaluationResult, GenerationJob, InstitutionalDataset, MLUtilityEvaluation, Workspace
 
 
 class DatasetAPITests(APITestCase):
@@ -350,3 +350,116 @@ class DatasetAPITests(APITestCase):
         out_path = Path(settings.PROJECT_ROOT) / job_obj.output_file
         if out_path.exists():
             out_path.unlink()
+
+    def test_ml_utility_targets_run_compare_all_three_models_and_failure_handling(self):
+        self.client.force_authenticate(user=self.user)
+        lines = ["gender,race/ethnicity,parental level of education,lunch,test preparation course,math score,reading score,writing score"]
+        for i in range(40):
+            prep = "completed" if i % 2 == 0 else "none"
+            gender = "female" if i % 3 == 0 else "male"
+            lunch = "standard" if i % 4 != 0 else "free/reduced"
+            math = 55 + (i % 35) + (5 if prep == "completed" else 0)
+            lines.append(f"{gender},group A,bachelor's degree,{lunch},{prep},{math},{math+2},{math+1}")
+        upload = SimpleUploadedFile("StudentsPerformance.csv", "\n".join(lines).encode("utf-8"), content_type="text/csv")
+
+        ds_resp = self.client.post(
+            reverse("institutional-dataset-list"),
+            {
+                "file": upload,
+                "name": "StudentsPerformance",
+                "category": "institutional_generic",
+                "authorization_confirmed": "true",
+            },
+            format="multipart",
+        )
+        self.assertEqual(ds_resp.status_code, status.HTTP_201_CREATED)
+        dataset_id = ds_resp.data["id"]
+
+        targets_resp = self.client.get(reverse("ml-utility-targets"), {"dataset": dataset_id})
+        self.assertEqual(targets_resp.status_code, status.HTTP_200_OK)
+        rec_map = {t["column"]: t["task_type"] for t in targets_resp.data["targets"]}
+        self.assertEqual(rec_map["math score"], "regression")
+        self.assertEqual(rec_map["test preparation course"], "classification")
+
+        batch_resp = self.client.post(
+            reverse("generation-job-batch"),
+            {
+                "dataset": dataset_id,
+                "model_types": ["gaussian_copula", "ctgan", "tvae"],
+                "num_rows": 40,
+                "epochs": 5,
+                "batch_size": 10,
+                "random_seed": 42,
+            },
+            format="json",
+        )
+        self.assertEqual(batch_resp.status_code, status.HTTP_201_CREATED)
+        job_ids = [j["id"] for j in batch_resp.data]
+
+        # 1. Regression on math score across all 3 models
+        reg_resp = self.client.post(
+            reverse("ml-utility-run"),
+            {
+                "job_ids": job_ids,
+                "target_column": "math score",
+                "task_type": "regression",
+                "algorithm": "random_forest",
+                "random_seed": 42,
+            },
+            format="json",
+        )
+        self.assertEqual(reg_resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(len(reg_resp.data), 3)
+        trtr_r2_values = {r["trtr_metrics"]["r2"] for r in reg_resp.data}
+        self.assertEqual(len(trtr_r2_values), 1)  # identical real test split
+        for r in reg_resp.data:
+            self.assertEqual(r["status"], "completed")
+            self.assertIn("r2", r["tstr_metrics"])
+            self.assertIn("rmse", r["tstr_metrics"])
+            self.assertIn("mae", r["tstr_metrics"])
+
+        # 2. Classification on test preparation course
+        clf_resp = self.client.post(
+            reverse("ml-utility-run"),
+            {
+                "job_ids": [job_ids[0]],
+                "target_column": "test preparation course",
+                "task_type": "classification",
+                "algorithm": "logistic_regression",
+                "random_seed": 42,
+            },
+            format="json",
+        )
+        self.assertEqual(clf_resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(clf_resp.data[0]["status"], "completed")
+        self.assertIn("macro_f1", clf_resp.data[0]["tstr_metrics"])
+
+        # 3. Missing target column -> failed evaluation with error_message
+        fail_resp = self.client.post(
+            reverse("ml-utility-run"),
+            {
+                "job_ids": [job_ids[0]],
+                "target_column": "nonexistent_col",
+                "task_type": "regression",
+                "algorithm": "random_forest",
+                "random_seed": 42,
+            },
+            format="json",
+        )
+        self.assertEqual(fail_resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(fail_resp.data[0]["status"], "failed")
+        self.assertIn("nonexistent_col", fail_resp.data[0]["error_message"])
+
+        # 4. Ownership isolation
+        self.client.force_authenticate(user=self.other_user)
+        other_list = self.client.get(reverse("ml-utility-list"))
+        self.assertEqual(other_list.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(other_list.data), 0)
+
+        self.client.force_authenticate(user=self.user)
+        for jid in job_ids:
+            j = GenerationJob.objects.get(id=jid)
+            p = Path(settings.PROJECT_ROOT) / j.output_file
+            if p.exists():
+                p.unlink()
+        self.client.delete(reverse("institutional-dataset-detail", args=[dataset_id]))

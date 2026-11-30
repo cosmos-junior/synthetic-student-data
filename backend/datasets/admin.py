@@ -2,7 +2,14 @@
 
 from django.contrib import admin
 
-from .models import AuditLog, EvaluationResult, GenerationJob, InstitutionalDataset, Workspace
+from .models import (
+    AuditLog,
+    EvaluationResult,
+    GenerationJob,
+    InstitutionalDataset,
+    MLUtilityEvaluation,
+    Workspace,
+)
 
 
 @admin.register(Workspace)
@@ -35,6 +42,12 @@ class EvaluationResultAdmin(admin.ModelAdmin):
         "final_score_r2",
         "evaluated_at",
     )
+
+
+@admin.register(MLUtilityEvaluation)
+class MLUtilityEvaluationAdmin(admin.ModelAdmin):
+    list_display = ("model_name", "target_column", "task_type", "algorithm", "status", "created_at")
+    list_filter = ("task_type", "status", "model_name")
 
 
 @admin.register(AuditLog)

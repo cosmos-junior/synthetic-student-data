@@ -24,7 +24,13 @@ from sdv.single_table import (
     TVAESynthesizer,
 )
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.ensemble import (
+    GradientBoostingClassifier,
+    GradientBoostingRegressor,
+    RandomForestClassifier,
+    RandomForestRegressor,
+)
+from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import (
     accuracy_score,
@@ -70,10 +76,48 @@ def _build_preprocessor(
     cat_cols = categorical_features if categorical_features is not None else ML_CATEGORICAL_FEATURES
     transformers = []
     if num_cols:
-        transformers.append(("num", StandardScaler(), num_cols))
+        num_pipe = Pipeline(
+            [
+                ("imputer", SimpleImputer(strategy="median")),
+                ("scaler", StandardScaler()),
+            ]
+        )
+        transformers.append(("num", num_pipe, num_cols))
     if cat_cols:
-        transformers.append(("cat", OneHotEncoder(handle_unknown="ignore"), cat_cols))
+        cat_pipe = Pipeline(
+            [
+                ("imputer", SimpleImputer(strategy="most_frequent")),
+                ("encoder", OneHotEncoder(handle_unknown="ignore")),
+            ]
+        )
+        transformers.append(("cat", cat_pipe, cat_cols))
     return ColumnTransformer(transformers=transformers)
+
+
+def recommend_ml_targets(
+    df: pd.DataFrame,
+    identifier_columns: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Recommend suitable classification or regression target columns for any tabular dataset."""
+    id_set = set(identifier_columns or [])
+    recommendations: list[dict[str, Any]] = []
+    for col in df.columns:
+        if col in id_set:
+            continue
+        series = df[col].dropna()
+        if series.empty:
+            continue
+        nunique = int(series.nunique())
+        is_num = pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series)
+        if is_num and nunique >= 10:
+            recommendations.append(
+                {"column": col, "task_type": "regression", "unique_count": nunique, "dtype": str(df[col].dtype)}
+            )
+        elif 2 <= nunique <= 15:
+            recommendations.append(
+                {"column": col, "task_type": "classification", "unique_count": nunique, "dtype": str(df[col].dtype)}
+            )
+    return recommendations
 
 
 def evaluate_statistical_fidelity(
@@ -210,6 +254,105 @@ def evaluate_privacy_risk(
         "membership_inference_risk": mia_risk,
         "privacy_risk_label": risk_band,
     }
+
+
+def evaluate_generic_ml_task(
+    train_data: pd.DataFrame,
+    test_data: pd.DataFrame,
+    target_column: str,
+    task_type: str,
+    algorithm: str = "random_forest",
+    identifier_columns: list[str] | None = None,
+    random_seed: int = 42,
+) -> dict[str, float]:
+    """Evaluate classification or regression utility without leakage, excluding identifiers and target."""
+    if target_column not in train_data.columns:
+        raise ValueError(f"Target column '{target_column}' is missing from training data.")
+    if target_column not in test_data.columns:
+        raise ValueError(f"Target column '{target_column}' is missing from test data.")
+
+    train_clean = train_data.dropna(subset=[target_column]).copy()
+    test_clean = test_data.dropna(subset=[target_column]).copy()
+    if train_clean.empty or test_clean.empty:
+        raise ValueError(f"Insufficient non-missing rows for target column '{target_column}'.")
+
+    excluded = set(identifier_columns or []) | {target_column}
+    feat_cols = [c for c in train_clean.columns if c in test_clean.columns and c not in excluded]
+    if not feat_cols:
+        raise ValueError("No predictive feature columns remain after excluding identifiers and target.")
+
+    num_cols = [
+        c for c in feat_cols
+        if pd.api.types.is_numeric_dtype(train_clean[c]) and not pd.api.types.is_bool_dtype(train_clean[c])
+    ]
+    cat_cols = [c for c in feat_cols if c not in num_cols]
+
+    x_train = train_clean[feat_cols]
+    x_test = test_clean[feat_cols]
+    y_train = train_clean[target_column]
+    y_test = test_clean[target_column]
+
+    if task_type == "classification":
+        y_train_str = y_train.astype(str)
+        y_test_str = y_test.astype(str)
+        if y_train_str.nunique() < 2:
+            raise ValueError(
+                f"Classification requires at least 2 distinct classes in '{target_column}'."
+            )
+        if y_train_str.nunique() > 30:
+            raise ValueError(
+                f"Target '{target_column}' has {y_train_str.nunique()} classes; use regression or a lower-cardinality target."
+            )
+
+        if algorithm == "logistic_regression":
+            estimator = LogisticRegression(max_iter=1000, random_state=random_seed)
+        elif algorithm == "gradient_boosting":
+            estimator = GradientBoostingClassifier(random_state=random_seed)
+        else:
+            estimator = RandomForestClassifier(n_estimators=150, random_state=random_seed)
+
+        pipe = Pipeline([("prep", _build_preprocessor(num_cols, cat_cols)), ("model", estimator)])
+        pipe.fit(x_train, y_train_str)
+        preds = pipe.predict(x_test)
+
+        metrics: dict[str, float] = {
+            "accuracy": round(float(accuracy_score(y_test_str, preds)), 4),
+            "precision": round(float(precision_score(y_test_str, preds, average="macro", zero_division=0)), 4),
+            "recall": round(float(recall_score(y_test_str, preds, average="macro", zero_division=0)), 4),
+            "macro_f1": round(float(f1_score(y_test_str, preds, average="macro", zero_division=0)), 4),
+        }
+        if y_train_str.nunique() == 2 and hasattr(pipe, "predict_proba"):
+            classes = list(pipe.classes_)
+            pos_label = sorted(classes)[-1]
+            probs = pipe.predict_proba(x_test)[:, classes.index(pos_label)]
+            y_bin = (y_test_str == pos_label).astype(int)
+            if len(np.unique(y_bin)) == 2:
+                metrics["roc_auc"] = round(float(roc_auc_score(y_bin, probs)), 4)
+        return metrics
+
+    if task_type == "regression":
+        if not pd.api.types.is_numeric_dtype(y_train) or pd.api.types.is_bool_dtype(y_train):
+            raise ValueError(f"Regression requires a numeric target column; '{target_column}' is {y_train.dtype}.")
+
+        if algorithm == "ridge":
+            estimator = Ridge(random_state=random_seed)
+        elif algorithm == "gradient_boosting":
+            estimator = GradientBoostingRegressor(random_state=random_seed)
+        else:
+            estimator = RandomForestRegressor(n_estimators=150, random_state=random_seed)
+
+        pipe = Pipeline([("prep", _build_preprocessor(num_cols, cat_cols)), ("model", estimator)])
+        pipe.fit(x_train, y_train.astype(float))
+        preds = pipe.predict(x_test)
+        y_true = y_test.astype(float)
+        rmse = float(np.sqrt(mean_squared_error(y_true, preds)))
+        return {
+            "mae": round(float(mean_absolute_error(y_true, preds)), 4),
+            "rmse": round(rmse, 4),
+            "r2": round(float(r2_score(y_true, preds)), 4),
+        }
+
+    raise ValueError(f"Unsupported task_type '{task_type}'. Expected 'classification' or 'regression'.")
 
 
 def evaluate_ml_utility(

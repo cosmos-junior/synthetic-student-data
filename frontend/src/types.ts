@@ -190,6 +190,33 @@ export interface EvaluationResult {
   evaluated_at: string;
 }
 
+export interface MLTargetRecommendation {
+  column: string;
+  task_type: "classification" | "regression";
+  unique_count: number;
+  dtype: string;
+}
+
+export interface MLUtilityEvaluation {
+  id: string;
+  dataset: string | null;
+  dataset_name: string;
+  dataset_version: number;
+  generation_job: string;
+  model_name: string;
+  target_column: string;
+  task_type: "classification" | "regression";
+  algorithm: string;
+  test_size: number;
+  random_seed: number;
+  trtr_metrics: Record<string, number>;
+  tstr_metrics: Record<string, number>;
+  status: "pending" | "running" | "completed" | "failed";
+  error_message: string;
+  created_at: string;
+  completed_at: string | null;
+}
+
 export interface AuditLogEntry {
   id: number;
   username: string | null;
