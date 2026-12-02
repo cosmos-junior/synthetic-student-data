@@ -52,6 +52,13 @@ from src.synthetic_data.generation_utils import (
     apply_student_post_processing,
     set_reproducible_seed,
 )
+from src.synthetic_data.privacy_evaluation import (
+    QUASI_IDENTIFIERS,
+    SENSITIVE_COLUMNS,
+    classify_privacy_risk,
+    evaluate_membership_inference,
+    evaluate_privacy_risk,
+)
 
 
 MODEL_FILES = {
@@ -145,114 +152,6 @@ def evaluate_statistical_fidelity(
         "column_pair_trends": round(float(quality_props.get("Column Pair Trends", np.nan)), 4),
         "data_validity": round(float(diag_props.get("Data Validity", np.nan)), 4),
         "data_structure": round(float(diag_props.get("Data Structure", np.nan)), 4),
-    }
-
-
-def _compute_nn_distances(reference_df: pd.DataFrame, query_df: pd.DataFrame) -> np.ndarray:
-    """Compute standardized Euclidean nearest-neighbor distances from query_df to reference_df."""
-    num_cols = [c for c in reference_df.columns if pd.api.types.is_numeric_dtype(reference_df[c])]
-    cat_cols = [c for c in reference_df.columns if c not in num_cols]
-
-    preprocessor = _build_preprocessor(num_cols, cat_cols)
-    ref_clean = reference_df.copy()
-    qry_clean = query_df.copy()
-    for c in num_cols:
-        median_val = float(ref_clean[c].median()) if ref_clean[c].notna().any() else 0.0
-        ref_clean[c] = ref_clean[c].fillna(median_val)
-        qry_clean[c] = qry_clean[c].fillna(median_val)
-    for c in cat_cols:
-        ref_clean[c] = ref_clean[c].fillna("MISSING").astype(str)
-        qry_clean[c] = qry_clean[c].fillna("MISSING").astype(str)
-
-    ref_mat = preprocessor.fit_transform(ref_clean)
-    qry_mat = preprocessor.transform(qry_clean)
-    nn = NearestNeighbors(n_neighbors=1, metric="euclidean")
-    nn.fit(ref_mat)
-    distances, _ = nn.kneighbors(qry_mat)
-    return distances.ravel()
-
-
-def classify_privacy_risk(
-    dcr_baseline_protection: float | None,
-    exact_duplicate_rate: float,
-    near_duplicate_rate: float,
-) -> str:
-    """Assign an explicit empirical risk band based on observed privacy indicators."""
-    if exact_duplicate_rate > 0.01 or near_duplicate_rate > 0.05 or (
-        dcr_baseline_protection is not None and dcr_baseline_protection < 0.15
-    ):
-        return "Elevated observed risk"
-    if (dcr_baseline_protection is not None and dcr_baseline_protection < 0.35) or near_duplicate_rate > 0.01:
-        return "Moderate observed risk"
-    return "Low observed risk"
-
-
-def evaluate_privacy_risk(
-    real_data: pd.DataFrame,
-    synthetic_data: pd.DataFrame,
-    metadata_dict: dict,
-    table_name: str = TABLE_NAME,
-    known_columns: list[str] | None = None,
-    sensitive_columns: list[str] | None = None,
-    holdout_data: pd.DataFrame | None = None,
-) -> dict[str, Any]:
-    """Compute SDMetrics privacy indicators, nearest-neighbor DCR, and duplicate rates.
-
-    Note: These are empirical privacy-risk indicators, not formal differential privacy guarantees.
-    """
-    new_row_score = NewRowSynthesis.compute(
-        real_data=real_data,
-        synthetic_data=synthetic_data,
-        metadata=metadata_dict,
-        table_name=table_name,
-    )
-    dcr_score = DCRBaselineProtection.compute(
-        real_data=real_data,
-        synthetic_data=synthetic_data,
-        metadata=metadata_dict,
-        table_name=table_name,
-    )
-
-    known_cols = [c for c in (known_columns or QUASI_IDENTIFIERS) if c in real_data.columns]
-    sens_cols = [c for c in (sensitive_columns or SENSITIVE_COLUMNS) if c in real_data.columns]
-    if known_cols and sens_cols:
-        disclosure_score = float(
-            DisclosureProtection.compute(
-                real_data=real_data,
-                synthetic_data=synthetic_data,
-                known_column_names=known_cols,
-                sensitive_column_names=sens_cols,
-            )
-        )
-    else:
-        disclosure_score = None
-
-    common_cols = [c for c in real_data.columns if c in synthetic_data.columns]
-    nn_distances = _compute_nn_distances(real_data[common_cols], synthetic_data[common_cols])
-    exact_dup_rate = float(np.mean(nn_distances <= 1e-6))
-    near_dup_rate = float(np.mean(nn_distances <= 0.05))
-
-    mia_risk = None
-    if holdout_data is not None and len(holdout_data) > 0:
-        holdout_distances = _compute_nn_distances(synthetic_data[common_cols], holdout_data[common_cols])
-        train_to_synth = _compute_nn_distances(synthetic_data[common_cols], real_data[common_cols])
-        threshold = float(np.percentile(holdout_distances, 10))
-        mia_risk = round(float(np.mean(train_to_synth <= threshold)), 4)
-
-    dcr_val = round(float(dcr_score), 4)
-    risk_band = classify_privacy_risk(dcr_val, exact_dup_rate, near_dup_rate)
-
-    return {
-        "new_row_synthesis": round(float(new_row_score), 4),
-        "dcr_baseline_protection": dcr_val,
-        "disclosure_protection": round(disclosure_score, 4) if disclosure_score is not None else None,
-        "dcr_mean": round(float(np.mean(nn_distances)), 4),
-        "dcr_min": round(float(np.min(nn_distances)), 4),
-        "dcr_p05": round(float(np.percentile(nn_distances, 5)), 4),
-        "exact_duplicate_rate": round(exact_dup_rate, 4),
-        "near_duplicate_rate": round(near_dup_rate, 4),
-        "membership_inference_risk": mia_risk,
-        "privacy_risk_label": risk_band,
     }
 
 

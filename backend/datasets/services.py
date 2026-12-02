@@ -382,7 +382,24 @@ def execute_generation_job(job: GenerationJob) -> GenerationJob:
             if wasserstein_mean is not None:
                 fidelity["wasserstein_mean"] = wasserstein_mean
 
-            privacy = evaluate_privacy_risk(eval_real, eval_synth, eval_meta, table_name=table_name)
+            holdout_ref = None
+        train_ref = eval_real
+        if len(eval_real) >= 30:
+            try:
+                train_ref, holdout_ref = train_test_split(
+                    eval_real, test_size=0.2, random_state=job.random_seed
+                )
+            except Exception:
+                train_ref, holdout_ref = eval_real, None
+
+        privacy = evaluate_privacy_risk(
+            train_ref,
+            eval_synth,
+            eval_meta,
+            table_name=table_name,
+            holdout_data=holdout_ref,
+            random_seed=job.random_seed,
+        )
 
             ml_utility = {}
             target_col = (job.model_config or {}).get("target_column") or (

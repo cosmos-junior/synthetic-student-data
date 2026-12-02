@@ -96,25 +96,26 @@ export function PrivacyPage({ token }: { token: string }) {
                 <th className="px-4 py-3">Disclosure Prot.</th>
                 <th className="px-4 py-3">DCR Mean / Min</th>
                 <th className="px-4 py-3">Near-Dup Rate</th>
+                <th className="px-4 py-3">MIA AUC / Adv.</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {isLoading ? (
                 <tr>
-                  <td colSpan={8} className="px-4 py-6 text-slate-500">
+                  <td colSpan={9} className="px-4 py-6 text-slate-500">
                     Loading privacy metrics...
                   </td>
                 </tr>
               ) : completedJobs.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="px-4 py-6 text-slate-500">
+                  <td colSpan={9} className="px-4 py-6 text-slate-500">
                     No completed experiments for this dataset selection.
                   </td>
                 </tr>
               ) : (
                 completedJobs.map((j) => {
                   const p = j.evaluation_json.privacy ?? {};
-                  const label = String(p.privacy_risk_label ?? "Moderate observed risk");
+                  const label = String(p.privacy_risk_label ?? "Moderate observed risk (empirical)");
                   return (
                     <tr key={j.id}>
                       <td className="px-4 py-3 font-semibold text-slate-900">
@@ -131,6 +132,9 @@ export function PrivacyPage({ token }: { token: string }) {
                         {p.dcr_mean ?? "—"} / {p.dcr_min ?? "—"}
                       </td>
                       <td className="px-4 py-3">{p.near_duplicate_rate ?? "—"}</td>
+                      <td className="px-4 py-3">
+                        {p.mia_roc_auc ?? "—"} / {p.mia_attack_advantage ?? "—"}
+                      </td>
                     </tr>
                   );
                 })
