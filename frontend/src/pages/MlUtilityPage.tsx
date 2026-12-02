@@ -64,6 +64,11 @@ export function MlUtilityPage({ token }: { token: string }) {
   const { data: evaluations = [], isLoading: evalsLoading } = useQuery({
     queryKey: ["ml-utility-evals", selectedDataset],
     queryFn: () => listMlUtilityEvaluations(token, selectedDataset),
+    refetchInterval: (query) => {
+      const list = query.state.data ?? [];
+      const hasActive = list.some((e) => e.status === "pending" || e.status === "running");
+      return hasActive ? 3000 : false;
+    },
   });
 
   const runMutation = useMutation({

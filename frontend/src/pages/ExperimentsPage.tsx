@@ -10,6 +10,13 @@ export function ExperimentsPage({ token }: { token: string }) {
   const { data: jobs = [], isLoading } = useQuery({
     queryKey: ["jobs"],
     queryFn: () => listJobs(token),
+    refetchInterval: (query) => {
+      const list = query.state.data ?? [];
+      const hasActive = list.some((j) =>
+        ["pending", "queued", "profiling", "training", "sampling", "validating", "evaluating"].includes(j.status)
+      );
+      return hasActive ? 3000 : false;
+    },
   });
 
   const rerunMutation = useMutation({

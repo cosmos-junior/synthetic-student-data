@@ -233,8 +233,11 @@ class InstitutionalDatasetViewSet(viewsets.ModelViewSet):
         if sort_by and sort_by in df.columns:
             df = df.sort_values(by=sort_by, ascending=(sort_dir != "desc"), kind="mergesort")
 
-        page = max(int(request.query_params.get("page", 1)), 1)
-        page_size = min(max(int(request.query_params.get("page_size", 25)), 1), 100)
+        try:
+            page = max(int(request.query_params.get("page", 1)), 1)
+            page_size = min(max(int(request.query_params.get("page_size", 25)), 1), 100)
+        except ValueError:
+            return Response({"detail": "page and page_size must be integers."}, status=status.HTTP_400_BAD_REQUEST)
         total_rows = len(df)
         start = (page - 1) * page_size
         end = start + page_size
@@ -458,7 +461,10 @@ class GenerationJobViewSet(viewsets.ModelViewSet):
                 {"detail": "Generated CSV file could not be found on disk."},
                 status=status.HTTP_404_NOT_FOUND,
             )
-        limit = min(int(request.query_params.get("limit", 10)), 100)
+        try:
+            limit = min(max(int(request.query_params.get("limit", 10)), 1), 100)
+        except ValueError:
+            return Response({"detail": "limit must be an integer."}, status=status.HTTP_400_BAD_REQUEST)
         df = pd.read_csv(file_path)
         return Response(
             {
