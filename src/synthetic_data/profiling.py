@@ -142,6 +142,8 @@ def profile_dataframe(df: pd.DataFrame) -> dict[str, Any]:
     categorical_cols: list[str] = []
     boolean_cols: list[str] = []
     datetime_cols: list[str] = []
+    constant_cols: list[str] = []
+    invalid_numeric_cols: list[str] = []
     identifier_candidates: list[str] = []
     sensitive_candidates: list[str] = []
 
@@ -151,10 +153,27 @@ def profile_dataframe(df: pd.DataFrame) -> dict[str, Any]:
         series = df[col]
         missing_count = int(series.isna().sum())
         unique_count = int(series.nunique(dropna=True))
+        is_constant = unique_count <= 1
+        if is_constant:
+            constant_cols.append(col)
 
         is_bool = pd.api.types.is_bool_dtype(series)
         is_datetime = pd.api.types.is_datetime64_any_dtype(series)
         is_numeric = pd.api.types.is_numeric_dtype(series) and not is_bool
+
+        has_invalid_numeric = False
+        if not is_bool and not is_datetime and not is_numeric:
+            non_null = series.dropna().astype(str)
+            if len(non_null) >= 5:
+                parsed_num = pd.to_numeric(non_null, errors="coerce")
+                num_ratio = float(parsed_num.notna().mean())
+                if 0.70 <= num_ratio < 1.0:
+                    has_invalid_numeric = True
+                    invalid_numeric_cols.append(col)
+                elif unique_count >= 3:
+                    parsed_dt = pd.to_datetime(non_null.head(50), errors="coerce", format="mixed")
+                    if float(parsed_dt.notna().mean()) >= 0.85:
+                        is_datetime = True
 
         if is_bool:
             detected_type = "boolean"
@@ -183,6 +202,11 @@ def profile_dataframe(df: pd.DataFrame) -> dict[str, Any]:
         if is_sensitive:
             sensitive_candidates.append(col)
 
+        rare_category_count = 0
+        if detected_type == "categorical" and row_count > 0:
+            freqs = series.dropna().astype(str).value_counts(normalize=True)
+            rare_category_count = int((freqs < 0.05).sum())
+
         col_info: dict[str, Any] = {
             "name": col,
             "detected_sdtype": "id" if is_identifier else detected_type,
@@ -190,6 +214,9 @@ def profile_dataframe(df: pd.DataFrame) -> dict[str, Any]:
             "missing_count": missing_count,
             "missing_pct": round((missing_count / max(row_count, 1)) * 100, 2),
             "unique_count": unique_count,
+            "is_constant": is_constant,
+            "has_invalid_numeric": has_invalid_numeric,
+            "rare_category_count": rare_category_count,
             "is_identifier": is_identifier,
             "is_sensitive": is_sensitive,
         }
@@ -225,6 +252,13 @@ def profile_dataframe(df: pd.DataFrame) -> dict[str, Any]:
             for r in corr_df.index
         }
 
+    modeling_cols = [c for c in df.columns if c not in identifier_candidates and c not in constant_cols]
+    suitability_notes: list[str] = []
+    if row_count < 50:
+        suitability_notes.append(f"Small dataset ({row_count} rows): deep learning models (CTGAN/TVAE) may underfit.")
+    if not modeling_cols:
+        suitability_notes.append("No non-constant modeling columns remain.")
+
     return {
         "row_count": row_count,
         "column_count": col_count,
@@ -235,10 +269,17 @@ def profile_dataframe(df: pd.DataFrame) -> dict[str, Any]:
         "categorical_columns": categorical_cols,
         "boolean_columns": boolean_cols,
         "datetime_columns": datetime_cols,
+        "constant_columns": constant_cols,
+        "invalid_numeric_columns": invalid_numeric_cols,
         "identifier_candidates": identifier_candidates,
         "sensitive_candidates": sensitive_candidates,
         "columns": column_profiles,
         "correlation_matrix": corr_matrix,
+        "suitability": {
+            "suitable_for_synthesis": len(modeling_cols) > 0 and row_count >= 10,
+            "modeling_column_count": len(modeling_cols),
+            "notes": suitability_notes,
+        },
     }
 
 
@@ -246,7 +287,7 @@ def build_metadata_warnings(
     profile: dict[str, Any],
     column_overrides: dict[str, str],
 ) -> list[str]:
-    """Generate warnings for metadata review (identifiers, missingness, cardinality)."""
+    """Generate warnings for metadata review (identifiers, constants, invalid numerics, missingness, cardinality)."""
     warnings_list: list[str] = []
     cols = [c["name"] for c in profile.get("columns", [])]
     id_cols = [c for c in cols if column_overrides.get(c) == "id"]
@@ -256,6 +297,15 @@ def build_metadata_warnings(
         warnings_list.append("All columns are classified as identifiers; no modeling columns remain.")
     elif not modeling_cols:
         warnings_list.append("No useful modeling columns remain after identifier exclusion.")
+
+    if profile.get("constant_columns"):
+        warnings_list.append(
+            f"Constant columns detected (no variance): {', '.join(profile['constant_columns'])}."
+        )
+    if profile.get("invalid_numeric_columns"):
+        warnings_list.append(
+            f"Mixed/invalid numeric values detected in string columns: {', '.join(profile['invalid_numeric_columns'])}."
+        )
 
     sens = profile.get("sensitive_candidates", [])
     if sens:

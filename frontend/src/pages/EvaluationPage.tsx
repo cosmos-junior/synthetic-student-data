@@ -77,19 +77,22 @@ export function EvaluationPage({ token }: { token: string }) {
                 <th className="px-4 py-3">Column Shapes</th>
                 <th className="px-4 py-3">Pair Trends</th>
                 <th className="px-4 py-3">Data Validity</th>
-                <th className="px-4 py-3">Wasserstein Dist.</th>
+                <th className="px-4 py-3">Wasserstein</th>
+                <th className="px-4 py-3">Corr. MAE</th>
+                <th className="px-4 py-3">Rare Cat.</th>
+                <th className="px-4 py-3">Missing Sim.</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {isLoading ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-6 text-slate-500">
+                  <td colSpan={10} className="px-4 py-6 text-slate-500">
                     Loading experiment evaluations...
                   </td>
                 </tr>
               ) : completedJobs.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-6 text-slate-500">
+                  <td colSpan={10} className="px-4 py-6 text-slate-500">
                     No completed experiments found for this dataset selection. Run an experiment in Generate Synthetic.
                   </td>
                 </tr>
@@ -107,6 +110,9 @@ export function EvaluationPage({ token }: { token: string }) {
                       <td className="px-4 py-3">{f.column_pair_trends?.toFixed(4) ?? "—"}</td>
                       <td className="px-4 py-3">{f.data_validity?.toFixed(4) ?? "—"}</td>
                       <td className="px-4 py-3">{f.wasserstein_mean?.toFixed(4) ?? "—"}</td>
+                      <td className="px-4 py-3">{f.correlation_mae?.toFixed(4) ?? "—"}</td>
+                      <td className="px-4 py-3">{f.rare_category_preservation?.toFixed(4) ?? "—"}</td>
+                      <td className="px-4 py-3">{f.missing_value_similarity?.toFixed(4) ?? "—"}</td>
                     </tr>
                   );
                 })

@@ -87,7 +87,9 @@ export function MlUtilityPage({ token }: { token: string }) {
   const completedEvals = evaluations.filter((e) => e.status === "completed");
   const failedEvals = evaluations.filter((e) => e.status === "failed");
 
-  const activeTaskEvals = completedEvals.filter((e) => e.task_type === taskType);
+  const activeTaskEvals = completedEvals.filter(
+    (e) => e.task_type === taskType && e.target_column === targetColumn && e.algorithm === algorithm
+  );
   const chartData = activeTaskEvals.flatMap<Record<string, string | number>>((e) => {
     if (taskType === "classification") {
       return [

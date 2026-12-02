@@ -343,6 +343,12 @@ class MLUtilityRunSerializer(serializers.Serializer):
     )
     test_size = serializers.FloatField(default=0.2, min_value=0.1, max_value=0.5)
     random_seed = serializers.IntegerField(default=42)
+    seeds = serializers.ListField(
+        child=serializers.IntegerField(),
+        required=False,
+        min_length=1,
+        max_length=5,
+    )
 
 
 class AuditLogSerializer(serializers.ModelSerializer):

@@ -48,6 +48,13 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from src.synthetic_data.configure_metadata import TABLE_NAME, configure_metadata
+from src.synthetic_data.fidelity_evaluation import (
+    compute_categorical_and_rare_preservation,
+    compute_correlation_mae,
+    compute_missing_value_similarity,
+    compute_numerical_fidelity_details,
+    evaluate_statistical_fidelity,
+)
 from src.synthetic_data.generation_utils import (
     apply_student_post_processing,
     set_reproducible_seed,
@@ -125,34 +132,6 @@ def recommend_ml_targets(
                 {"column": col, "task_type": "classification", "unique_count": nunique, "dtype": str(df[col].dtype)}
             )
     return recommendations
-
-
-def evaluate_statistical_fidelity(
-    real_data: pd.DataFrame,
-    synthetic_data: pd.DataFrame,
-    metadata_dict: dict,
-    table_name: str = TABLE_NAME,
-) -> dict[str, float]:
-    """Compute SDMetrics QualityReport and DiagnosticReport scores."""
-
-    real_tables = {table_name: real_data}
-    synth_tables = {table_name: synthetic_data}
-
-    quality_report = QualityReport()
-    quality_report.generate(real_tables, synth_tables, metadata_dict, verbose=False)
-    quality_props = quality_report.get_properties().set_index("Property")["Score"]
-
-    diagnostic_report = DiagnosticReport()
-    diagnostic_report.generate(real_tables, synth_tables, metadata_dict, verbose=False)
-    diag_props = diagnostic_report.get_properties().set_index("Property")["Score"]
-
-    return {
-        "quality_overall": round(float(quality_report.get_score()), 4),
-        "column_shapes": round(float(quality_props.get("Column Shapes", np.nan)), 4),
-        "column_pair_trends": round(float(quality_props.get("Column Pair Trends", np.nan)), 4),
-        "data_validity": round(float(diag_props.get("Data Validity", np.nan)), 4),
-        "data_structure": round(float(diag_props.get("Data Structure", np.nan)), 4),
-    }
 
 
 def evaluate_generic_ml_task(

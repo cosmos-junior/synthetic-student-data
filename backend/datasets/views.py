@@ -564,9 +564,27 @@ class MLUtilityRunView(APIView):
         if not request.user.is_staff:
             jobs_qs = jobs_qs.filter(created_by=request.user)
         jobs = list(jobs_qs)
-        if not jobs:
-            return Response({"detail": "No matching generation jobs found."}, status=status.HTTP_404_NOT_FOUND)
+        if len(jobs) != len(set(data["job_ids"])):
+            return Response(
+                {"detail": "One or more requested generation jobs were not found or are not accessible."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
 
+        non_completed = [str(j.id) for j in jobs if j.status != GenerationJob.Status.COMPLETED]
+        if non_completed:
+            return Response(
+                {"detail": f"All compared jobs must be completed before ML utility evaluation: {non_completed}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        dataset_ids = {str(j.dataset_id) if j.dataset_id else "builtin" for j in jobs}
+        if len(dataset_ids) > 1:
+            return Response(
+                {"detail": "Compared generation jobs must belong to the same dataset."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        seeds = data.get("seeds") or [data["random_seed"]]
         created_evals = []
         with transaction.atomic():
             for job in jobs:
@@ -579,7 +597,8 @@ class MLUtilityRunView(APIView):
                     task_type=data["task_type"],
                     algorithm=data["algorithm"],
                     test_size=data["test_size"],
-                    random_seed=data["random_seed"],
+                    random_seed=seeds[0],
+                    trtr_metrics={"seeds": seeds},
                     status=MLUtilityEvaluation.Status.PENDING,
                     created_by=request.user,
                 )

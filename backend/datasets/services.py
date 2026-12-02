@@ -515,53 +515,72 @@ def run_ml_utility_evaluation(evaluation: MLUtilityEvaluation) -> MLUtilityEvalu
         if len(clean_real) < 20:
             raise ValueError(f"At least 20 non-missing rows are required to split and evaluate '{target_col}'.")
 
-        stratify_col = None
-        if evaluation.task_type == MLUtilityEvaluation.TaskType.CLASSIFICATION:
-            counts = clean_real[target_col].astype(str).value_counts()
-            if counts.min() >= 2 and len(counts) >= 2:
-                stratify_col = clean_real[target_col].astype(str)
+        seeds = (evaluation.trtr_metrics or {}).get("seeds") or [evaluation.random_seed]
+        trtr_runs = []
+        tstr_runs = []
 
-        r_train, r_test = train_test_split(
-            clean_real,
-            test_size=evaluation.test_size,
-            random_state=evaluation.random_seed,
-            stratify=stratify_col,
-        )
+        for seed in seeds:
+            stratify_col = None
+            if evaluation.task_type == MLUtilityEvaluation.TaskType.CLASSIFICATION:
+                counts = clean_real[target_col].astype(str).value_counts()
+                if counts.min() >= 2 and len(counts) >= 2:
+                    stratify_col = clean_real[target_col].astype(str)
 
-        # Evaluate TRTR on real training split -> real test split
-        trtr_metrics = evaluate_generic_ml_task(
-            r_train,
-            r_test,
-            target_column=target_col,
-            task_type=evaluation.task_type,
-            algorithm=evaluation.algorithm,
-            identifier_columns=id_cols,
-            random_seed=evaluation.random_seed,
-        )
+            r_train, r_test = train_test_split(
+                clean_real,
+                test_size=evaluation.test_size,
+                random_state=seed,
+                stratify=stratify_col,
+            )
 
-        # Fit synthesizer strictly on r_train so r_test remains untouched (zero leakage)
-        set_reproducible_seed(evaluation.random_seed)
-        split_meta = build_sdv_metadata(
-            r_train,
-            table_name=table_name,
-            column_overrides={k: v for k, v in overrides.items() if k in r_train.columns and v != "id"},
-        )
-        synth = _build_synthesizer_factory(job)(split_meta)
-        synth.fit({table_name: r_train})
-        sampled = synth.sample(num_rows=len(r_train))
-        split_synth_df = sampled[table_name] if isinstance(sampled, dict) else sampled
-        if is_student_case:
-            split_synth_df = apply_student_post_processing(split_synth_df)
+            trtr_runs.append(
+                evaluate_generic_ml_task(
+                    r_train,
+                    r_test,
+                    target_column=target_col,
+                    task_type=evaluation.task_type,
+                    algorithm=evaluation.algorithm,
+                    identifier_columns=id_cols,
+                    random_seed=seed,
+                )
+            )
 
-        tstr_metrics = evaluate_generic_ml_task(
-            split_synth_df,
-            r_test,
-            target_column=target_col,
-            task_type=evaluation.task_type,
-            algorithm=evaluation.algorithm,
-            identifier_columns=id_cols,
-            random_seed=evaluation.random_seed,
-        )
+            # Fit synthesizer strictly on r_train so r_test remains untouched (zero leakage)
+            set_reproducible_seed(seed)
+            split_meta = build_sdv_metadata(
+                r_train,
+                table_name=table_name,
+                column_overrides={k: v for k, v in overrides.items() if k in r_train.columns and v != "id"},
+            )
+            synth = _build_synthesizer_factory(job)(split_meta)
+            synth.fit({table_name: r_train})
+            sampled = synth.sample(num_rows=len(r_train))
+            split_synth_df = sampled[table_name] if isinstance(sampled, dict) else sampled
+            if is_student_case:
+                split_synth_df = apply_student_post_processing(split_synth_df)
+
+            tstr_runs.append(
+                evaluate_generic_ml_task(
+                    split_synth_df,
+                    r_test,
+                    target_column=target_col,
+                    task_type=evaluation.task_type,
+                    algorithm=evaluation.algorithm,
+                    identifier_columns=id_cols,
+                    random_seed=seed,
+                )
+            )
+
+        trtr_df = pd.DataFrame(trtr_runs)
+        tstr_df = pd.DataFrame(tstr_runs)
+        trtr_metrics = trtr_df.mean().round(4).to_dict()
+        tstr_metrics = tstr_df.mean().round(4).to_dict()
+        if len(seeds) > 1:
+            for k, v in trtr_df.std().fillna(0).round(4).to_dict().items():
+                trtr_metrics[f"{k}_std"] = v
+            for k, v in tstr_df.std().fillna(0).round(4).to_dict().items():
+                tstr_metrics[f"{k}_std"] = v
+        trtr_metrics["seeds"] = seeds
 
         evaluation.trtr_metrics = trtr_metrics
         evaluation.tstr_metrics = tstr_metrics
