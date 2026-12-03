@@ -463,3 +463,208 @@ class DatasetAPITests(APITestCase):
             if p.exists():
                 p.unlink()
         self.client.delete(reverse("institutional-dataset-detail", args=[dataset_id]))
+
+    def test_ml_utility_rejects_mismatched_version_or_preprocessing_and_tracks_multi_seed_experiment_group(self):
+        self.client.force_authenticate(user=self.user)
+        lines = ["group_label,feature_x,target_score"]
+        for i in range(60):
+            lbl = "alpha" if i % 2 == 0 else "beta"
+            x = 10 + i
+            y = 2 * x + (5 if lbl == "alpha" else 0)
+            lines.append(f"{lbl},{x},{y}")
+        upload = SimpleUploadedFile("ExperimentControl.csv", "\n".join(lines).encode("utf-8"), content_type="text/csv")
+
+        ds_resp = self.client.post(
+            reverse("institutional-dataset-list"),
+            {
+                "file": upload,
+                "name": "ExperimentControl",
+                "category": "institutional_generic",
+                "authorization_confirmed": "true",
+            },
+            format="multipart",
+        )
+        self.assertEqual(ds_resp.status_code, status.HTTP_201_CREATED)
+        dataset_id = ds_resp.data["id"]
+
+        job1_resp = self.client.post(
+            reverse("generation-job-list"),
+            {
+                "dataset": dataset_id,
+                "model_type": "gaussian_copula",
+                "num_rows": 30,
+                "random_seed": 42,
+            },
+            format="json",
+        )
+        self.assertEqual(job1_resp.status_code, status.HTTP_201_CREATED)
+        job1_id = job1_resp.data["id"]
+
+        # Confirm metadata + change preprocessing strategy -> increments metadata_version
+        meta_resp = self.client.post(
+            reverse("institutional-dataset-confirm-metadata", args=[dataset_id]),
+            {
+                "column_overrides": {
+                    "group_label": "categorical",
+                    "feature_x": "numerical",
+                    "target_score": "numerical",
+                },
+                "preprocessing_config": {
+                    "missing_strategy": "impute_median_mode",
+                    "excluded_columns": [],
+                },
+            },
+            format="json",
+        )
+        self.assertEqual(meta_resp.status_code, status.HTTP_200_OK)
+
+        batch_resp = self.client.post(
+            reverse("generation-job-batch"),
+            {
+                "dataset": dataset_id,
+                "model_types": ["gaussian_copula", "tvae"],
+                "num_rows": 40,
+                "epochs": 5,
+                "batch_size": 10,
+                "random_seed": 7,
+            },
+            format="json",
+        )
+        self.assertEqual(batch_resp.status_code, status.HTTP_201_CREATED)
+        compatible_ids = [j["id"] for j in batch_resp.data]
+
+        # Mixing job1 (metadata_version=1, missing_strategy=keep) with job2 (version=2, impute_median_mode) must fail
+        mismatch_resp = self.client.post(
+            reverse("ml-utility-run"),
+            {
+                "job_ids": [job1_id, compatible_ids[0]],
+                "target_column": "target_score",
+                "task_type": "regression",
+                "algorithm": "random_forest",
+                "seeds": [42, 7],
+            },
+            format="json",
+        )
+        self.assertEqual(mismatch_resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("dataset version", mismatch_resp.data["detail"].lower())
+
+        # Compatible jobs run cleanly with repeated seeds under a shared experiment_group
+        ok_resp = self.client.post(
+            reverse("ml-utility-run"),
+            {
+                "job_ids": compatible_ids,
+                "target_column": "target_score",
+                "task_type": "regression",
+                "algorithm": "random_forest",
+                "seeds": [42, 7],
+            },
+            format="json",
+        )
+        self.assertEqual(ok_resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(len(ok_resp.data), 2)
+        group_ids = {r["experiment_group"] for r in ok_resp.data}
+        self.assertEqual(len(group_ids), 1)
+        group_id = next(iter(group_ids))
+        for r in ok_resp.data:
+            self.assertEqual(r["status"], "completed")
+            self.assertEqual(r["seeds"], [42, 7])
+            self.assertEqual(r["successful_repetitions"], 2)
+            self.assertIn("r2_std", r["trtr_metrics"])
+            self.assertIn("r2_std", r["tstr_metrics"])
+        # Same real splits for every synthesizer
+        self.assertEqual(ok_resp.data[0]["trtr_metrics"]["r2"], ok_resp.data[1]["trtr_metrics"]["r2"])
+        self.assertEqual(ok_resp.data[0]["trtr_metrics"]["r2_std"], ok_resp.data[1]["trtr_metrics"]["r2_std"])
+
+        filtered_resp = self.client.get(reverse("ml-utility-list"), {"experiment_group": group_id})
+        self.assertEqual(filtered_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(filtered_resp.data), 2)
+
+        for jid in [job1_id, *compatible_ids]:
+            j = GenerationJob.objects.get(id=jid)
+            p = Path(settings.PROJECT_ROOT) / j.output_file
+            if p.exists():
+                p.unlink()
+        self.client.delete(reverse("institutional-dataset-detail", args=[dataset_id]))
+
+    def test_privacy_evaluation_splits_holdout_before_fitting_privacy_synthesizer(self):
+        import pandas as pd
+        from sklearn.model_selection import train_test_split
+        import datasets.services.generation_service as gen_svc
+
+        self.client.force_authenticate(user=self.user)
+        lines = ["segment,feature_a,feature_b"]
+        for i in range(70):
+            seg = "north" if i % 2 == 0 else "south"
+            lines.append(f"{seg},{100.0 + i},{200.0 + i * 2}")
+        upload = SimpleUploadedFile("PrivacyIsolation.csv", "\n".join(lines).encode("utf-8"), content_type="text/csv")
+
+        ds_resp = self.client.post(
+            reverse("institutional-dataset-list"),
+            {
+                "file": upload,
+                "name": "PrivacyIsolation",
+                "category": "institutional_generic",
+                "authorization_confirmed": "true",
+            },
+            format="multipart",
+        )
+        self.assertEqual(ds_resp.status_code, status.HTTP_201_CREATED)
+        dataset_id = ds_resp.data["id"]
+
+        fitted_frames: list[pd.DataFrame] = []
+        real_builder = gen_svc._build_synthesizer_factory
+
+        def spying_builder(job):
+            inner_factory = real_builder(job)
+
+            def make_synth(metadata):
+                synth = inner_factory(metadata)
+                orig_fit = synth.fit
+
+                def spy_fit(data, *args, **kwargs):
+                    if isinstance(data, dict):
+                        for tbl in data.values():
+                            fitted_frames.append(tbl.copy())
+                    return orig_fit(data, *args, **kwargs)
+
+                synth.fit = spy_fit
+                return synth
+
+            return make_synth
+
+        with patch.object(gen_svc, "build_synthesizer_factory", side_effect=spying_builder):
+            job_resp = self.client.post(
+                reverse("generation-job-list"),
+                {
+                    "dataset": dataset_id,
+                    "model_type": "gaussian_copula",
+                    "num_rows": 30,
+                    "random_seed": 42,
+                },
+                format="json",
+            )
+
+        self.assertEqual(job_resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(job_resp.data["status"], "completed")
+        self.assertEqual(len(fitted_frames), 2)
+
+        full_fit_df, priv_fit_df = fitted_frames
+        self.assertEqual(len(full_fit_df), 70)
+        raw_df = pd.read_csv(Path(settings.PROJECT_ROOT) / InstitutionalDataset.objects.get(id=dataset_id).file_path)
+        expected_member, expected_holdout = train_test_split(raw_df, test_size=0.3, random_state=42)
+        self.assertEqual(len(priv_fit_df), len(expected_member))
+        self.assertEqual(set(priv_fit_df["feature_a"]), set(expected_member["feature_a"]))
+        self.assertTrue(set(priv_fit_df["feature_a"]).isdisjoint(set(expected_holdout["feature_a"])))
+
+        privacy = job_resp.data["evaluation_json"]["privacy"]
+        self.assertEqual(privacy["mia_status"], "completed")
+        self.assertGreater(privacy["mia_calibration_size"], 0)
+        self.assertGreater(privacy["mia_test_size"], 0)
+        self.assertIn("dedicated_member_split_70pct", privacy["reference_populations"]["dcr_and_new_row_synthesis"])
+        self.assertEqual(privacy["reference_populations"]["mia"], "disjoint_member_vs_holdout")
+
+        j = GenerationJob.objects.get(id=job_resp.data["id"])
+        p = Path(settings.PROJECT_ROOT) / j.output_file
+        if p.exists():
+            p.unlink()
+        self.client.delete(reverse("institutional-dataset-detail", args=[dataset_id]))

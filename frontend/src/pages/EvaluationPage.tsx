@@ -1,7 +1,17 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { Info } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { listDatasets, listJobs } from "../api";
+
+function toNumericOrNull(val: unknown): number | null {
+  return typeof val === "number" && Number.isFinite(val) ? val : null;
+}
+
+function formatMetric(val: unknown, digits = 4): string {
+  const num = toNumericOrNull(val);
+  return num !== null ? num.toFixed(digits) : "Unavailable";
+}
 
 export function EvaluationPage({ token }: { token: string }) {
   const [selectedDataset, setSelectedDataset] = useState<string>("all");
@@ -15,12 +25,21 @@ export function EvaluationPage({ token }: { token: string }) {
     return j.dataset === selectedDataset;
   });
 
-  const chartData = completedJobs.map((j) => ({
-    label: `${j.model_type_display} (${j.id.slice(0, 6)})`,
-    quality_overall: j.evaluation_json.fidelity?.quality_overall ?? 0,
-    column_shapes: j.evaluation_json.fidelity?.column_shapes ?? 0,
-    column_pair_trends: j.evaluation_json.fidelity?.column_pair_trends ?? 0,
-  }));
+  // Preserve null for unavailable metrics so missing values are excluded rather than plotted as 0
+  const chartData = completedJobs.map((j) => {
+    const f = j.evaluation_json.fidelity ?? {};
+    return {
+      label: `${j.model_type_display} (${j.id.slice(0, 6)})`,
+      quality_overall: toNumericOrNull(f.quality_overall),
+      column_shapes: toNumericOrNull(f.column_shapes),
+      column_pair_trends: toNumericOrNull(f.column_pair_trends),
+    };
+  });
+
+  const hasQuality = chartData.some((d) => d.quality_overall !== null);
+  const hasShapes = chartData.some((d) => d.column_shapes !== null);
+  const hasPairs = chartData.some((d) => d.column_pair_trends !== null);
+  const hasAnyChartMetric = hasQuality || hasShapes || hasPairs;
 
   return (
     <div className="space-y-6">
@@ -28,7 +47,7 @@ export function EvaluationPage({ token }: { token: string }) {
         <div>
           <h1 className="text-2xl font-bold text-slate-900">Statistical Fidelity Evaluation</h1>
           <p className="text-sm text-slate-500">
-            Experiment-scoped SDMetrics fidelity and Wasserstein distance results for your selected dataset.
+            Experiment-scoped SDMetrics fidelity, Wasserstein distance, correlation MAE, and missingness results.
           </p>
         </div>
         <select
@@ -46,7 +65,7 @@ export function EvaluationPage({ token }: { token: string }) {
         </select>
       </div>
 
-      {chartData.length > 0 && (
+      {hasAnyChartMetric && (
         <section className="bg-white rounded-xl border border-slate-200 p-5">
           <h2 className="text-base font-semibold text-slate-900 mb-4">Fidelity Comparison (Higher = Better)</h2>
           <div className="h-72">
@@ -57,9 +76,15 @@ export function EvaluationPage({ token }: { token: string }) {
                 <YAxis domain={[0, 1]} tick={{ fontSize: 12 }} />
                 <Tooltip />
                 <Legend />
-                <Bar dataKey="quality_overall" name="Overall Quality" fill="#0d9488" radius={[6, 6, 0, 0]} />
-                <Bar dataKey="column_shapes" name="Column Shapes" fill="#0f172a" radius={[6, 6, 0, 0]} />
-                <Bar dataKey="column_pair_trends" name="Column Pair Trends" fill="#64748b" radius={[6, 6, 0, 0]} />
+                {hasQuality && (
+                  <Bar dataKey="quality_overall" name="Overall Quality" fill="#0d9488" radius={[6, 6, 0, 0]} />
+                )}
+                {hasShapes && (
+                  <Bar dataKey="column_shapes" name="Column Shapes" fill="#0f172a" radius={[6, 6, 0, 0]} />
+                )}
+                {hasPairs && (
+                  <Bar dataKey="column_pair_trends" name="Column Pair Trends" fill="#64748b" radius={[6, 6, 0, 0]} />
+                )}
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -72,7 +97,7 @@ export function EvaluationPage({ token }: { token: string }) {
             <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase">
               <tr>
                 <th className="px-4 py-3">Experiment / Model</th>
-                <th className="px-4 py-3">Dataset</th>
+                <th className="px-4 py-3">Dataset (Rows)</th>
                 <th className="px-4 py-3">Overall Quality</th>
                 <th className="px-4 py-3">Column Shapes</th>
                 <th className="px-4 py-3">Pair Trends</th>
@@ -104,21 +129,34 @@ export function EvaluationPage({ token }: { token: string }) {
                       <td className="px-4 py-3 font-semibold text-slate-900">
                         {j.model_type_display} <span className="text-slate-400">({j.id.slice(0, 6)})</span>
                       </td>
-                      <td className="px-4 py-3 text-slate-600">{j.dataset_name}</td>
-                      <td className="px-4 py-3">{f.quality_overall?.toFixed(4) ?? "—"}</td>
-                      <td className="px-4 py-3">{f.column_shapes?.toFixed(4) ?? "—"}</td>
-                      <td className="px-4 py-3">{f.column_pair_trends?.toFixed(4) ?? "—"}</td>
-                      <td className="px-4 py-3">{f.data_validity?.toFixed(4) ?? "—"}</td>
-                      <td className="px-4 py-3">{f.wasserstein_mean?.toFixed(4) ?? "—"}</td>
-                      <td className="px-4 py-3">{f.correlation_mae?.toFixed(4) ?? "—"}</td>
-                      <td className="px-4 py-3">{f.rare_category_preservation?.toFixed(4) ?? "—"}</td>
-                      <td className="px-4 py-3">{f.missing_value_similarity?.toFixed(4) ?? "—"}</td>
+                      <td className="px-4 py-3 text-slate-600">
+                        {j.dataset_name} ({j.training_row_count} → {j.num_rows})
+                      </td>
+                      <td className="px-4 py-3">{formatMetric(f.quality_overall)}</td>
+                      <td className="px-4 py-3">{formatMetric(f.column_shapes)}</td>
+                      <td className="px-4 py-3">{formatMetric(f.column_pair_trends)}</td>
+                      <td className="px-4 py-3">{formatMetric(f.data_validity)}</td>
+                      <td className="px-4 py-3">{formatMetric(f.wasserstein_mean)}</td>
+                      <td className="px-4 py-3">{formatMetric(f.correlation_mae)}</td>
+                      <td className="px-4 py-3">{formatMetric(f.rare_category_preservation)}</td>
+                      <td className="px-4 py-3">{formatMetric(f.missing_value_similarity)}</td>
                     </tr>
                   );
                 })
               )}
             </tbody>
           </table>
+        </div>
+      </section>
+
+      <section className="bg-slate-100 rounded-xl p-4 text-xs text-slate-700 flex items-start gap-2.5">
+        <Info className="w-4 h-4 text-teal-600 shrink-0 mt-0.5" />
+        <div>
+          <strong>Metric Guide:</strong> <strong>Overall Quality</strong>, <strong>Column Shapes</strong>,{" "}
+          <strong>Pair Trends</strong>, <strong>Data Validity</strong>, <strong>Rare Category Preservation</strong>, and{" "}
+          <strong>Missing Similarity</strong> range from 0.0 to 1.0 (higher is closer to real training data).{" "}
+          <strong>Normalized Wasserstein Distance</strong> and <strong>Correlation MAE</strong> measure distribution and
+          correlation drift (lower is better; marked <em>Unavailable</em> if fewer than 2 numerical columns exist).
         </div>
       </section>
     </div>

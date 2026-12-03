@@ -26,7 +26,7 @@ from src.synthetic_data.validation import validate_student_data
 
 from ..models import GenerationJob, InstitutionalDataset
 from . import evaluation_service as eval_svc
-from .preprocessing_service import apply_preprocessing
+from .preprocessing_service import apply_preprocessing, apply_preprocessing_train_test
 
 
 def build_synthesizer_factory(job: GenerationJob):
@@ -94,7 +94,8 @@ def execute_generation_job(job: GenerationJob) -> GenerationJob:
         if job.dataset is not None:
             source_path = settings.PROJECT_ROOT / job.dataset.file_path
             raw_df = pd.read_csv(source_path)
-            training_df, prep_decisions = apply_preprocessing(raw_df, job.dataset.preprocessing_config or {})
+            prep_config = job.dataset.preprocessing_config or {}
+            training_df, prep_decisions = apply_preprocessing(raw_df, prep_config)
             is_student_case = (
                 job.dataset.category == InstitutionalDataset.Category.STUDENT_ACADEMIC
                 and {"coursework_score", "exam_score", "final_score", "grade", "academic_status"}.issubset(
@@ -117,14 +118,17 @@ def execute_generation_job(job: GenerationJob) -> GenerationJob:
             metadata = build_sdv_metadata(model_df, table_name=table_name, column_overrides=overrides)
         else:
             default_path = settings.PROJECT_ROOT / "data" / "processed" / "student_training_data.csv"
-            training_df = pd.read_csv(default_path)
+            raw_df = pd.read_csv(default_path)
+            prep_config = {"missing_strategy": "keep", "excluded_columns": ["student_id"]}
+            training_df = raw_df.copy()
             is_student_case = True
             id_cols = ["student_id"]
             table_name = "student_records"
             job.dataset_fingerprint = compute_file_sha256(default_path)
             job.metadata_version = 1
-            job.preprocessing_decisions = {"missing_strategy": "keep", "excluded_columns": ["student_id"]}
+            job.preprocessing_decisions = prep_config
             model_df = training_df.copy()
+            overrides = {"year_of_study": "ordinal"}
             metadata = None
 
         job.training_row_count = len(training_df)
@@ -183,24 +187,48 @@ def execute_generation_job(job: GenerationJob) -> GenerationJob:
 
             fidelity = svc_pkg.evaluate_statistical_fidelity(eval_real, eval_synth, eval_meta, table_name=table_name)
 
-            holdout_ref = None
-            train_ref = eval_real
-            if len(eval_real) >= 30:
-                try:
-                    train_ref, holdout_ref = train_test_split(
-                        eval_real, test_size=0.2, random_state=job.random_seed
-                    )
-                except Exception:
-                    train_ref, holdout_ref = eval_real, None
+            # Leak-free privacy evaluation: split raw data FIRST into member train and non-member holdout,
+            # fit preprocessing/metadata/synthesizer strictly on member records, and evaluate on that dedicated sample.
+            if len(raw_df) >= 50:
+                raw_member, raw_holdout = train_test_split(
+                    raw_df, test_size=0.3, random_state=job.random_seed
+                )
+                prep_member, prep_holdout = apply_preprocessing_train_test(raw_member, raw_holdout, prep_config)
+                priv_member = prep_member.drop(columns=id_cols, errors="ignore")
+                priv_holdout = prep_holdout.drop(columns=id_cols, errors="ignore")
 
-            privacy = svc_pkg.evaluate_privacy_risk(
-                train_ref,
-                eval_synth,
-                eval_meta,
-                table_name=table_name,
-                holdout_data=holdout_ref,
-                random_seed=job.random_seed,
-            )
+                priv_meta = build_sdv_metadata(
+                    priv_member,
+                    table_name=table_name,
+                    column_overrides={k: v for k, v in overrides.items() if k in priv_member.columns and v != "id"},
+                )
+                set_reproducible_seed(job.random_seed)
+                priv_synth = build_synthesizer_factory(job)(priv_meta)
+                priv_synth.fit({table_name: priv_member})
+                priv_sampled = priv_synth.sample(num_rows=len(priv_member))
+                priv_synth_df = priv_sampled[table_name] if isinstance(priv_sampled, dict) else priv_sampled
+                if is_student_case:
+                    priv_synth_df = apply_student_post_processing(priv_synth_df)
+
+                privacy = svc_pkg.evaluate_privacy_risk(
+                    priv_member,
+                    priv_synth_df,
+                    priv_meta.to_dict(),
+                    table_name=table_name,
+                    holdout_data=priv_holdout,
+                    random_seed=job.random_seed,
+                    reference_population_label="dedicated_member_split_70pct",
+                )
+            else:
+                privacy = svc_pkg.evaluate_privacy_risk(
+                    eval_real,
+                    eval_synth,
+                    eval_meta,
+                    table_name=table_name,
+                    holdout_data=None,
+                    random_seed=job.random_seed,
+                    reference_population_label="full_preprocessed_training_data",
+                )
 
             ml_utility = {}
             target_col = (job.model_config or {}).get("target_column") or (
@@ -209,31 +237,39 @@ def execute_generation_job(job: GenerationJob) -> GenerationJob:
             reg_col = (job.model_config or {}).get("regression_target") or (
                 "final_score" if is_student_case and "final_score" in eval_real.columns else None
             )
-            if target_col and target_col in eval_real.columns and len(eval_real) >= 30:
+            if target_col and target_col in raw_df.columns and len(raw_df) >= 30:
                 set_reproducible_seed(job.random_seed)
-                stratify_col = eval_real[target_col] if eval_real[target_col].value_counts().min() >= 2 else None
-                r_train, r_test = train_test_split(
-                    eval_real, test_size=0.2, random_state=job.random_seed, stratify=stratify_col
-                )
-                holdout_synth = build_synthesizer_factory(job)(
-                    build_sdv_metadata(r_train, table_name=table_name)
-                )
-                holdout_synth.fit({table_name: r_train})
-                sampled = holdout_synth.sample(num_rows=len(r_train))
-                split_df = sampled[table_name] if isinstance(sampled, dict) else sampled
-                if is_student_case:
-                    split_df = apply_student_post_processing(split_df)
-                feat_cols = [c for c in eval_real.columns if c not in {target_col, reg_col, "grade", "exam_score"}]
-                ml_utility = {
-                    "target_column": target_col,
-                    "regression_target": reg_col,
-                    "trtr": evaluate_ml_utility(
-                        r_train, r_test, target_column=target_col, regression_target=reg_col, features=feat_cols
-                    ),
-                    "tstr": evaluate_ml_utility(
-                        split_df, r_test, target_column=target_col, regression_target=reg_col, features=feat_cols
-                    ),
-                }
+                ml_raw = raw_df.dropna(subset=[target_col]).reset_index(drop=True)
+                if len(ml_raw) >= 30:
+                    stratify_col = ml_raw[target_col] if ml_raw[target_col].value_counts().min() >= 2 else None
+                    raw_ml_train, raw_ml_test = train_test_split(
+                        ml_raw, test_size=0.2, random_state=job.random_seed, stratify=stratify_col
+                    )
+                    prep_ml_train, prep_ml_test = apply_preprocessing_train_test(raw_ml_train, raw_ml_test, prep_config)
+                    r_train = prep_ml_train.drop(columns=id_cols, errors="ignore")
+                    r_test = prep_ml_test.drop(columns=id_cols, errors="ignore")
+                    ml_meta = build_sdv_metadata(
+                        r_train,
+                        table_name=table_name,
+                        column_overrides={k: v for k, v in overrides.items() if k in r_train.columns and v != "id"},
+                    )
+                    holdout_synth = build_synthesizer_factory(job)(ml_meta)
+                    holdout_synth.fit({table_name: r_train})
+                    sampled = holdout_synth.sample(num_rows=len(r_train))
+                    split_df = sampled[table_name] if isinstance(sampled, dict) else sampled
+                    if is_student_case:
+                        split_df = apply_student_post_processing(split_df)
+                    feat_cols = [c for c in r_train.columns if c not in {target_col, reg_col, "grade", "exam_score"}]
+                    ml_utility = {
+                        "target_column": target_col,
+                        "regression_target": reg_col,
+                        "trtr": evaluate_ml_utility(
+                            r_train, r_test, target_column=target_col, regression_target=reg_col, features=feat_cols
+                        ),
+                        "tstr": evaluate_ml_utility(
+                            split_df, r_test, target_column=target_col, regression_target=reg_col, features=feat_cols
+                        ),
+                    }
 
             suitability = eval_svc.build_suitability_assessment(fidelity, privacy, ml_utility)
             job.evaluation_json = {

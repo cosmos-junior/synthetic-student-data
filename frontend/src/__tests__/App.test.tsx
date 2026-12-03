@@ -4,8 +4,10 @@ import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import App from "../App";
+import { EvaluationPage } from "../pages/EvaluationPage";
 import { LoginPage } from "../pages/LoginPage";
 import { MlUtilityPage } from "../pages/MlUtilityPage";
+import { PrivacyPage } from "../pages/PrivacyPage";
 import { RegisterPage } from "../pages/RegisterPage";
 
 function renderWithQuery(ui: React.ReactElement) {
@@ -114,9 +116,12 @@ describe("Authentication & Protected Routing", () => {
             JSON.stringify([
               {
                 id: "ev-1",
+                experiment_group: "grp-1",
                 dataset: "ds-1",
                 dataset_name: "StudentsPerformance",
                 dataset_version: 1,
+                dataset_fingerprint: "abc",
+                preprocessing_config: { missing_strategy: "keep" },
                 generation_job: "job-1",
                 model_name: "Gaussian Copula",
                 target_column: "math score",
@@ -124,12 +129,38 @@ describe("Authentication & Protected Routing", () => {
                 algorithm: "random_forest",
                 test_size: 0.2,
                 random_seed: 42,
-                trtr_metrics: { r2: 0.81, rmse: 6.2, mae: 4.9 },
-                tstr_metrics: { r2: 0.78, rmse: 6.8, mae: 5.3 },
+                seeds: [42, 7],
+                successful_repetitions: 2,
+                trtr_metrics: { r2: 0.81, r2_std: 0.02, rmse: 6.2, mae: 4.9 },
+                tstr_metrics: { r2: 0.78, r2_std: 0.03, rmse: 6.8, mae: 5.3 },
                 status: "completed",
                 error_message: "",
                 created_at: "2026-11-30T10:00:00Z",
                 completed_at: "2026-11-30T10:00:05Z",
+              },
+              {
+                id: "ev-2",
+                experiment_group: "grp-2",
+                dataset: "ds-1",
+                dataset_name: "StudentsPerformance",
+                dataset_version: 2,
+                dataset_fingerprint: "def",
+                preprocessing_config: { missing_strategy: "impute_median_mode" },
+                generation_job: "job-2",
+                model_name: "CTGAN",
+                target_column: "reading score",
+                task_type: "regression",
+                algorithm: "random_forest",
+                test_size: 0.2,
+                random_seed: 42,
+                seeds: [42],
+                successful_repetitions: 1,
+                trtr_metrics: { r2: 0.55, rmse: 8.1, mae: 6.2 },
+                tstr_metrics: { r2: 0.55, rmse: 8.4, mae: 6.4 },
+                status: "completed",
+                error_message: "",
+                created_at: "2026-11-30T09:00:00Z",
+                completed_at: "2026-11-30T09:00:05Z",
               },
             ]),
             { status: 200 }
@@ -147,8 +178,119 @@ describe("Authentication & Protected Routing", () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByText(/R²=0.81/)).toBeInTheDocument();
-      expect(screen.getByText(/R²=0.78/)).toBeInTheDocument();
+      expect(screen.getByText(/R²=0.8100 ± 0.0200/)).toBeInTheDocument();
+      expect(screen.getByText(/R²=0.7800 ± 0.0300/)).toBeInTheDocument();
+      expect(screen.getByText(/2\/2 \(random_forest\)/)).toBeInTheDocument();
+    });
+    // Ensure runs from incompatible experiment_group (grp-2) are isolated and not mixed into grp-1 table
+    expect(screen.queryByText(/0.5500/)).not.toBeInTheDocument();
+  });
+
+  it("displays explicit Unavailable and Insufficient sample states on PrivacyPage without zero substitution", async () => {
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/datasets/")) {
+        return Promise.resolve(new Response("[]", { status: 200 }));
+      }
+      if (url.includes("/jobs/")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              {
+                id: "job-priv-1",
+                dataset: null,
+                dataset_name: "Built-in",
+                model_type_display: "Gaussian Copula",
+                status: "completed",
+                evaluation_json: {
+                  privacy: {
+                    privacy_risk_label: "Low empirical proximity",
+                    new_row_synthesis: 1.0,
+                    dcr_baseline_protection: 0.72,
+                    disclosure_protection: null,
+                    dcr_mean: 1.234,
+                    dcr_min: 0.456,
+                    n_encoded_features: 12,
+                    near_duplicate_rate: 0.0,
+                    mia_status: "insufficient_sample",
+                    mia_roc_auc: null,
+                    mia_attack_advantage: null,
+                    mia_note: "Need >= 15 members and non-members",
+                  },
+                },
+              },
+            ]),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response("[]", { status: 200 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(
+      <MemoryRouter>
+        <PrivacyPage token="test-token" />
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Unavailable")).toBeInTheDocument();
+      expect(screen.getByText("Insufficient sample")).toBeInTheDocument();
+      expect(screen.getByText(/Need >= 15 members and non-members/)).toBeInTheDocument();
+      expect(screen.getByText(/1.234 \/ 0.456 \(12D\)/)).toBeInTheDocument();
+    });
+  });
+
+  it("displays Unavailable for null fidelity metrics on EvaluationPage instead of plotting or printing zero", async () => {
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/datasets/")) {
+        return Promise.resolve(new Response("[]", { status: 200 }));
+      }
+      if (url.includes("/jobs/")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              {
+                id: "job-fid-1",
+                dataset: null,
+                dataset_name: "SingleNum",
+                model_type_display: "TVAE",
+                status: "completed",
+                training_row_count: 100,
+                num_rows: 100,
+                evaluation_json: {
+                  fidelity: {
+                    quality_overall: 0.88,
+                    column_shapes: 0.91,
+                    column_pair_trends: null,
+                    data_validity: 1.0,
+                    wasserstein_mean: 0.042,
+                    correlation_mae: null,
+                    rare_category_preservation: 0.95,
+                    missing_value_similarity: 1.0,
+                  },
+                },
+              },
+            ]),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response("[]", { status: 200 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(
+      <MemoryRouter>
+        <EvaluationPage token="test-token" />
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByText("Unavailable").length).toBeGreaterThanOrEqual(2);
+      expect(screen.getByText("0.0420")).toBeInTheDocument();
     });
   });
 });

@@ -105,6 +105,8 @@ export interface GenerationJob {
   dataset: string | null;
   dataset_name: string;
   dataset_fingerprint: string;
+  metadata_version: number;
+  preprocessing_decisions?: Record<string, unknown>;
   model_type: ModelType;
   model_type_display: string;
   num_rows: number;
@@ -199,9 +201,12 @@ export interface MLTargetRecommendation {
 
 export interface MLUtilityEvaluation {
   id: string;
+  experiment_group: string;
   dataset: string | null;
   dataset_name: string;
   dataset_version: number;
+  dataset_fingerprint: string;
+  preprocessing_config: Record<string, unknown>;
   generation_job: string;
   model_name: string;
   target_column: string;
@@ -209,7 +214,9 @@ export interface MLUtilityEvaluation {
   algorithm: string;
   test_size: number;
   random_seed: number;
-  trtr_metrics: Record<string, number>;
+  seeds: number[];
+  successful_repetitions: number;
+  trtr_metrics: Record<string, number | number[]>;
   tstr_metrics: Record<string, number>;
   status: "pending" | "running" | "completed" | "failed";
   error_message: string;

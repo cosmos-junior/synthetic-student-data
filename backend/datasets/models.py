@@ -199,6 +199,7 @@ class MLUtilityEvaluation(models.Model):
         FAILED = "failed", "Failed"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    experiment_group = models.UUIDField(default=uuid.uuid4, db_index=True)
     dataset = models.ForeignKey(
         InstitutionalDataset,
         on_delete=models.SET_NULL,
@@ -207,6 +208,8 @@ class MLUtilityEvaluation(models.Model):
         related_name="ml_evaluations",
     )
     dataset_version = models.PositiveIntegerField(default=1)
+    dataset_fingerprint = models.CharField(max_length=64, blank=True)
+    preprocessing_config = models.JSONField(default=dict, blank=True)
     generation_job = models.ForeignKey(
         GenerationJob,
         on_delete=models.CASCADE,
@@ -218,6 +221,8 @@ class MLUtilityEvaluation(models.Model):
     algorithm = models.CharField(max_length=48, default="random_forest")
     test_size = models.FloatField(default=0.2)
     random_seed = models.IntegerField(default=42)
+    seeds = models.JSONField(default=list, blank=True)
+    successful_repetitions = models.PositiveIntegerField(default=0)
     trtr_metrics = models.JSONField(default=dict, blank=True)
     tstr_metrics = models.JSONField(default=dict, blank=True)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)

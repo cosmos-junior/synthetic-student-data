@@ -24,6 +24,9 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 QUASI_IDENTIFIERS = ["age", "gender", "programme", "year_of_study"]
 SENSITIVE_COLUMNS = ["grade", "academic_status"]
 
+MIN_MIA_PER_CLASS = 15
+CALIBRATION_FRACTION = 0.4
+
 
 def _build_distance_preprocessor(
     num_cols: list[str],
@@ -49,7 +52,11 @@ def compute_nn_distances_with_dim(
     reference_df: pd.DataFrame,
     query_df: pd.DataFrame,
 ) -> tuple[np.ndarray, int]:
-    """Compute standardized Euclidean 1-NN distances from query_df to reference_df and encoded dimension."""
+    """Compute standardized Euclidean 1-NN distances from query_df to reference_df.
+
+    Scaling and encoding are fitted strictly on reference_df so query records never
+    influence preprocessing parameters.
+    """
     num_cols = [
         c for c in reference_df.columns
         if pd.api.types.is_numeric_dtype(reference_df[c]) and not pd.api.types.is_bool_dtype(reference_df[c])
@@ -71,62 +78,118 @@ def compute_nn_distances_with_dim(
     return distances.ravel(), int(ref_mat.shape[1])
 
 
+def calibrate_mia_threshold(
+    d_cal_member: np.ndarray,
+    d_cal_non_member: np.ndarray,
+) -> float:
+    """Select an attack distance threshold strictly from calibration distances.
+
+    Maximizes calibration TPR - FPR (equivalently balanced accuracy on calibration split)
+    across candidate quantile thresholds, breaking ties toward the calibration median.
+    """
+    combined = np.concatenate([d_cal_member, d_cal_non_member])
+    candidates = np.unique(np.quantile(combined, np.linspace(0.1, 0.9, 17)))
+    best_tau = float(np.median(combined))
+    best_score = -1.0
+
+    for tau in candidates:
+        tpr = float(np.mean(d_cal_member <= tau))
+        fpr = float(np.mean(d_cal_non_member <= tau))
+        diff = tpr - fpr
+        if diff > best_score:
+            best_score = diff
+            best_tau = float(tau)
+    return best_tau
+
+
 def evaluate_membership_inference(
     member_df: pd.DataFrame,
     non_member_df: pd.DataFrame,
     synthetic_df: pd.DataFrame,
+    calibration_fraction: float = CALIBRATION_FRACTION,
+    min_per_class: int = MIN_MIA_PER_CLASS,
     random_seed: int = 42,
-) -> dict[str, float | int | None]:
-    """Run a balanced empirical Membership Inference Attack (MIA) using distance-to-synthetic-record.
+) -> dict[str, Any]:
+    """Run a balanced, split-calibrated empirical Membership Inference Attack (MIA).
 
-    Members (label=1) are records used to train the synthesizer; non-members (label=0) are
-    held-out records from the same distribution. Attackers score records by -DCR(record, synthetic).
+    Splits balanced member and non-member records into disjoint calibration and test sets.
+    The distance threshold is selected solely on the calibration set; ROC-AUC, precision,
+    recall, TPR, FPR, and attack advantage are reported on the independent test set.
     """
     common_cols = [
         c for c in member_df.columns if c in non_member_df.columns and c in synthetic_df.columns
     ]
-    n_eval = min(len(member_df), len(non_member_df))
-    if not common_cols or n_eval < 5 or len(synthetic_df) < 5:
+    n_bal = min(len(member_df), len(non_member_df))
+    if not common_cols or len(synthetic_df) < 5 or n_bal < min_per_class:
         return {
+            "mia_status": "insufficient_sample",
+            "mia_note": (
+                f"Insufficient records for independent calibration and attack-test splits "
+                f"(need >= {min_per_class} members and >= {min_per_class} non-members; "
+                f"got {len(member_df)} members, {len(non_member_df)} non-members)."
+            ),
             "mia_roc_auc": None,
             "mia_precision": None,
             "mia_recall": None,
+            "mia_tpr": None,
+            "mia_fpr": None,
             "mia_attack_advantage": None,
-            "mia_sample_size": int(n_eval),
+            "mia_threshold": None,
+            "mia_calibration_size": 0,
+            "mia_test_size": 0,
+            "mia_sample_size": 0,
         }
 
     rng = np.random.default_rng(random_seed)
-    m_idx = rng.choice(len(member_df), size=n_eval, replace=False)
-    nm_idx = rng.choice(len(non_member_df), size=n_eval, replace=False)
+    m_perm = rng.permutation(len(member_df))[:n_bal]
+    nm_perm = rng.permutation(len(non_member_df))[:n_bal]
 
-    m_sample = member_df.iloc[m_idx][common_cols]
-    nm_sample = non_member_df.iloc[nm_idx][common_cols]
+    n_cal = max(4, int(round(n_bal * calibration_fraction)))
+    n_cal = min(n_cal, n_bal - 5)
+    n_test = n_bal - n_cal
+
+    m_cal = member_df.iloc[m_perm[:n_cal]][common_cols]
+    m_test = member_df.iloc[m_perm[n_cal:]][common_cols]
+    nm_cal = non_member_df.iloc[nm_perm[:n_cal]][common_cols]
+    nm_test = non_member_df.iloc[nm_perm[n_cal:]][common_cols]
+
     synth_clean = synthetic_df[common_cols]
 
-    d_member, _ = compute_nn_distances_with_dim(synth_clean, m_sample)
-    d_non_member, _ = compute_nn_distances_with_dim(synth_clean, nm_sample)
+    d_cal_m, _ = compute_nn_distances_with_dim(synth_clean, m_cal)
+    d_cal_nm, _ = compute_nn_distances_with_dim(synth_clean, nm_cal)
+    threshold = calibrate_mia_threshold(d_cal_m, d_cal_nm)
 
-    y_true = np.concatenate([np.ones(n_eval, dtype=int), np.zeros(n_eval, dtype=int)])
-    distances = np.concatenate([d_member, d_non_member])
-    scores = -distances
+    d_test_m, _ = compute_nn_distances_with_dim(synth_clean, m_test)
+    d_test_nm, _ = compute_nn_distances_with_dim(synth_clean, nm_test)
 
-    # Calibrate threshold at median distance of combined evaluation sample
-    threshold = float(np.median(distances))
-    y_pred = (distances <= threshold).astype(int)
+    y_true = np.concatenate([np.ones(n_test, dtype=int), np.zeros(n_test, dtype=int)])
+    test_distances = np.concatenate([d_test_m, d_test_nm])
+    test_scores = -test_distances
+    y_pred = (test_distances <= threshold).astype(int)
 
-    roc_auc = float(roc_auc_score(y_true, scores)) if len(np.unique(scores)) > 1 else 0.5
+    roc_auc = float(roc_auc_score(y_true, test_scores)) if len(np.unique(test_scores)) > 1 else 0.5
     precision = float(precision_score(y_true, y_pred, zero_division=0))
     recall = float(recall_score(y_true, y_pred, zero_division=0))
-    tpr = float(np.mean(y_pred[:n_eval] == 1))
-    fpr = float(np.mean(y_pred[n_eval:] == 1))
+    tpr = float(np.mean(y_pred[:n_test] == 1))
+    fpr = float(np.mean(y_pred[n_test:] == 1))
     advantage = float(abs(tpr - fpr))
 
     return {
+        "mia_status": "completed",
+        "mia_note": (
+            f"Balanced split-calibrated empirical MIA ({n_cal} per class calibration, "
+            f"{n_test} per class independent test). Advantage = |TPR - FPR|."
+        ),
         "mia_roc_auc": round(roc_auc, 4),
         "mia_precision": round(precision, 4),
         "mia_recall": round(recall, 4),
+        "mia_tpr": round(tpr, 4),
+        "mia_fpr": round(fpr, 4),
         "mia_attack_advantage": round(advantage, 4),
-        "mia_sample_size": int(n_eval),
+        "mia_threshold": round(threshold, 4),
+        "mia_calibration_size": int(2 * n_cal),
+        "mia_test_size": int(2 * n_test),
+        "mia_sample_size": int(2 * n_test),
     }
 
 
@@ -139,10 +202,10 @@ def classify_privacy_risk(
     if exact_duplicate_rate > 0.01 or near_duplicate_rate > 0.05 or (
         dcr_baseline_protection is not None and dcr_baseline_protection < 0.15
     ):
-        return "Elevated observed risk (empirical)"
+        return "Elevated empirical proximity"
     if (dcr_baseline_protection is not None and dcr_baseline_protection < 0.35) or near_duplicate_rate > 0.01:
-        return "Moderate observed risk (empirical)"
-    return "Low observed risk (empirical)"
+        return "Moderate empirical proximity"
+    return "Low empirical proximity"
 
 
 def evaluate_privacy_risk(
@@ -155,6 +218,7 @@ def evaluate_privacy_risk(
     holdout_data: pd.DataFrame | None = None,
     near_duplicate_threshold: float = 0.05,
     random_seed: int = 42,
+    reference_population_label: str = "member_training_split",
 ) -> dict[str, Any]:
     """Compute SDMetrics privacy indicators, nearest-neighbor DCR, duplicate rates, and empirical MIA."""
 
@@ -192,17 +256,25 @@ def evaluate_privacy_risk(
     exact_dup_rate = float(np.mean(nn_distances <= 1e-6))
     near_dup_rate = float(np.mean(nn_distances <= near_duplicate_threshold))
 
-    mia_results: dict[str, float | int | None] = {
-        "mia_roc_auc": None,
-        "mia_precision": None,
-        "mia_recall": None,
-        "mia_attack_advantage": None,
-        "mia_sample_size": 0,
-    }
-    if holdout_data is not None and len(holdout_data) >= 5:
+    if holdout_data is not None:
         mia_results = evaluate_membership_inference(
             real_data, holdout_data, synthetic_data, random_seed=random_seed
         )
+    else:
+        mia_results = {
+            "mia_status": "insufficient_sample",
+            "mia_note": "No independent non-member holdout split provided for membership inference evaluation.",
+            "mia_roc_auc": None,
+            "mia_precision": None,
+            "mia_recall": None,
+            "mia_tpr": None,
+            "mia_fpr": None,
+            "mia_attack_advantage": None,
+            "mia_threshold": None,
+            "mia_calibration_size": 0,
+            "mia_test_size": 0,
+            "mia_sample_size": 0,
+        }
 
     dcr_val = round(float(dcr_score), 4)
     risk_band = classify_privacy_risk(dcr_val, exact_dup_rate, near_dup_rate)
@@ -222,5 +294,15 @@ def evaluate_privacy_risk(
         "membership_inference_risk": mia_results["mia_attack_advantage"],
         **mia_results,
         "privacy_risk_label": risk_band,
+        "reference_populations": {
+            "dcr_and_new_row_synthesis": reference_population_label,
+            "disclosure_protection": reference_population_label if disclosure_score is not None else "unavailable",
+            "mia": "disjoint_member_vs_holdout" if mia_results["mia_status"] == "completed" else "unavailable",
+        },
+        "threshold_documentation": (
+            "Elevated proximity: exact_duplicate_rate > 1% OR near_duplicate_rate (DCR <= 0.05) > 5% "
+            "OR DCRBaselineProtection < 0.15. Moderate: DCRBaselineProtection < 0.35 or near_duplicate_rate > 1%. "
+            "Standardized Euclidean distance scales with encoded feature dimensionality (n_encoded_features)."
+        ),
         "is_formal_differential_privacy": False,
     }

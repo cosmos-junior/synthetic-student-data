@@ -263,6 +263,7 @@ export function runMlUtilityEvaluation(
     task_type: "classification" | "regression";
     algorithm: string;
     random_seed: number;
+    seeds?: number[];
     test_size?: number;
   }
 ): Promise<MLUtilityEvaluation[]> {

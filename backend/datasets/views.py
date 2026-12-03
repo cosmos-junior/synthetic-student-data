@@ -1,5 +1,6 @@
 """REST API views with auth lifecycle, workspaces, uploads, profiling, Celery jobs, and reports."""
 
+import uuid
 import pandas as pd
 from django.conf import settings
 from django.db import transaction
@@ -529,6 +530,9 @@ class MLUtilityEvaluationListView(APIView):
         job_id = request.query_params.get("job")
         if job_id:
             qs = qs.filter(generation_job_id=job_id)
+        group_id = request.query_params.get("experiment_group")
+        if group_id:
+            qs = qs.filter(experiment_group=group_id)
         return Response(MLUtilityEvaluationSerializer(qs, many=True).data)
 
 
@@ -590,13 +594,31 @@ class MLUtilityRunView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        fingerprints = {j.dataset_fingerprint for j in jobs}
+        metadata_versions = {j.metadata_version for j in jobs}
+        prep_configs = {repr(sorted((j.preprocessing_decisions or {}).items())) for j in jobs}
+        if len(fingerprints) > 1 or len(metadata_versions) > 1 or len(prep_configs) > 1:
+            return Response(
+                {
+                    "detail": (
+                        "Compared generation jobs must share the same dataset version, fingerprint, "
+                        "and preprocessing configuration."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         seeds = data.get("seeds") or [data["random_seed"]]
+        group_id = uuid.uuid4()
         created_evals = []
         with transaction.atomic():
             for job in jobs:
                 ev = MLUtilityEvaluation.objects.create(
+                    experiment_group=group_id,
                     dataset=job.dataset,
-                    dataset_version=job.dataset.metadata_version if job.dataset else 1,
+                    dataset_version=job.metadata_version,
+                    dataset_fingerprint=job.dataset_fingerprint,
+                    preprocessing_config=job.preprocessing_decisions or {},
                     generation_job=job,
                     model_name=job.get_model_type_display(),
                     target_column=data["target_column"],
@@ -604,6 +626,7 @@ class MLUtilityRunView(APIView):
                     algorithm=data["algorithm"],
                     test_size=data["test_size"],
                     random_seed=seeds[0],
+                    seeds=seeds,
                     trtr_metrics={"seeds": seeds},
                     status=MLUtilityEvaluation.Status.PENDING,
                     created_by=request.user,

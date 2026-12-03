@@ -14,7 +14,7 @@ from src.synthetic_data.profiling import build_sdv_metadata
 
 from ..models import GenerationJob, InstitutionalDataset, MLUtilityEvaluation
 from .generation_service import build_synthesizer_factory
-from .preprocessing_service import apply_preprocessing
+from .preprocessing_service import apply_preprocessing_train_test
 
 
 def run_ml_utility_evaluation(evaluation: MLUtilityEvaluation) -> MLUtilityEvaluation:
@@ -27,39 +27,41 @@ def run_ml_utility_evaluation(evaluation: MLUtilityEvaluation) -> MLUtilityEvalu
     job = evaluation.generation_job
     try:
         if job.status != GenerationJob.Status.COMPLETED:
-            raise ValueError(f"Generation job must be completed before ML utility evaluation (status: {job.status}).")
+            raise ValueError(
+                f"Generation job must be completed before ML utility evaluation (status: {job.status})."
+            )
 
         if job.dataset is not None:
             source_path = settings.PROJECT_ROOT / job.dataset.file_path
             raw_df = pd.read_csv(source_path)
-            training_df, _ = apply_preprocessing(raw_df, job.dataset.preprocessing_config or {})
+            prep_config = job.preprocessing_decisions or job.dataset.preprocessing_config or {}
             is_student_case = (
                 job.dataset.category == InstitutionalDataset.Category.STUDENT_ACADEMIC
                 and {"coursework_score", "exam_score", "final_score", "grade", "academic_status"}.issubset(
-                    training_df.columns
+                    raw_df.columns
                 )
             )
             id_cols = [
                 col for col, sdtype in job.dataset.column_overrides.items()
-                if sdtype == "id" and col in training_df.columns
-            ] or [c for c in job.dataset.profile_json.get("identifier_candidates", []) if c in training_df.columns]
+                if sdtype == "id" and col in raw_df.columns
+            ] or [c for c in job.dataset.profile_json.get("identifier_candidates", []) if c in raw_df.columns]
             table_name = "records"
-            model_df = training_df.drop(columns=id_cols, errors="ignore")
             overrides = {
                 k: v for k, v in job.dataset.column_overrides.items()
-                if k in model_df.columns and v != "id"
+                if k in raw_df.columns and v != "id"
             }
         else:
             default_path = settings.PROJECT_ROOT / "data" / "processed" / "student_training_data.csv"
-            training_df = pd.read_csv(default_path)
+            raw_df = pd.read_csv(default_path)
+            prep_config = {"missing_strategy": "keep", "excluded_columns": ["student_id"]}
             is_student_case = True
             id_cols = ["student_id"]
             table_name = "student_records"
-            model_df = training_df.drop(columns=id_cols, errors="ignore")
             overrides = {"year_of_study": "ordinal"}
 
         target_col = evaluation.target_column
-        if target_col not in model_df.columns:
+        excluded_cols = set(prep_config.get("excluded_columns", []))
+        if target_col not in raw_df.columns or target_col in excluded_cols or target_col in id_cols:
             raise ValueError(f"Target column '{target_col}' is not present in the modeling dataset.")
 
         if job.output_file:
@@ -71,27 +73,34 @@ def run_ml_utility_evaluation(evaluation: MLUtilityEvaluation) -> MLUtilityEvalu
                         f"Target column '{target_col}' is missing from the generated synthetic dataset."
                     )
 
-        clean_real = model_df.dropna(subset=[target_col]).copy()
-        if len(clean_real) < 20:
-            raise ValueError(f"At least 20 non-missing rows are required to split and evaluate '{target_col}'.")
+        clean_raw = raw_df.dropna(subset=[target_col]).copy()
+        if len(clean_raw) < 20:
+            raise ValueError(
+                f"At least 20 non-missing rows are required to split and evaluate '{target_col}'."
+            )
 
-        seeds = (evaluation.trtr_metrics or {}).get("seeds") or [evaluation.random_seed]
+        seeds = evaluation.seeds or (evaluation.trtr_metrics or {}).get("seeds") or [evaluation.random_seed]
         trtr_runs = []
         tstr_runs = []
 
         for seed in seeds:
             stratify_col = None
             if evaluation.task_type == MLUtilityEvaluation.TaskType.CLASSIFICATION:
-                counts = clean_real[target_col].astype(str).value_counts()
+                counts = clean_raw[target_col].astype(str).value_counts()
                 if counts.min() >= 2 and len(counts) >= 2:
-                    stratify_col = clean_real[target_col].astype(str)
+                    stratify_col = clean_raw[target_col].astype(str)
 
-            r_train, r_test = train_test_split(
-                clean_real,
+            raw_train, raw_test = train_test_split(
+                clean_raw,
                 test_size=evaluation.test_size,
                 random_state=seed,
                 stratify=stratify_col,
             )
+
+            # Fit imputation/preprocessing strictly on raw_train before transforming raw_test
+            prep_train, prep_test = apply_preprocessing_train_test(raw_train, raw_test, prep_config)
+            r_train = prep_train.drop(columns=id_cols, errors="ignore")
+            r_test = prep_test.drop(columns=id_cols, errors="ignore")
 
             trtr_runs.append(
                 evaluate_generic_ml_task(
@@ -141,6 +150,8 @@ def run_ml_utility_evaluation(evaluation: MLUtilityEvaluation) -> MLUtilityEvalu
                 tstr_metrics[f"{k}_std"] = v
         trtr_metrics["seeds"] = seeds
 
+        evaluation.seeds = seeds
+        evaluation.successful_repetitions = len(tstr_runs)
         evaluation.trtr_metrics = trtr_metrics
         evaluation.tstr_metrics = tstr_metrics
         evaluation.status = MLUtilityEvaluation.Status.COMPLETED

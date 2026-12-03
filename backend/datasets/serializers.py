@@ -310,9 +310,12 @@ class MLUtilityEvaluationSerializer(serializers.ModelSerializer):
         model = MLUtilityEvaluation
         fields = [
             "id",
+            "experiment_group",
             "dataset",
             "dataset_name",
             "dataset_version",
+            "dataset_fingerprint",
+            "preprocessing_config",
             "generation_job",
             "model_name",
             "target_column",
@@ -320,6 +323,8 @@ class MLUtilityEvaluationSerializer(serializers.ModelSerializer):
             "algorithm",
             "test_size",
             "random_seed",
+            "seeds",
+            "successful_repetitions",
             "trtr_metrics",
             "tstr_metrics",
             "status",
