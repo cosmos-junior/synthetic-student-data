@@ -1,8 +1,19 @@
-import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { Info } from "lucide-react";
+import { useEffect, useMemo, useRef } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
+import { AlertTriangle, Info, RefreshCw } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { listDatasets, listJobs } from "../api";
+import { listDatasets, listJobs, listModelEvaluations, runDatasetEvaluations } from "../api";
+
+const ACTIVE_STATUSES = new Set([
+  "pending",
+  "queued",
+  "profiling",
+  "training",
+  "sampling",
+  "validating",
+  "evaluating",
+]);
 
 function toNumericOrNull(val: unknown): number | null {
   return typeof val === "number" && Number.isFinite(val) ? val : null;
@@ -10,36 +21,149 @@ function toNumericOrNull(val: unknown): number | null {
 
 function formatMetric(val: unknown, digits = 4): string {
   const num = toNumericOrNull(val);
-  return num !== null ? num.toFixed(digits) : "Unavailable";
+  return num !== null ? num.toFixed(digits) : "N/A";
 }
 
 export function EvaluationPage({ token }: { token: string }) {
-  const [selectedDataset, setSelectedDataset] = useState<string>("all");
-  const { data: datasets = [] } = useQuery({ queryKey: ["datasets", ""], queryFn: () => listDatasets(token) });
-  const { data: jobs = [], isLoading } = useQuery({ queryKey: ["jobs"], queryFn: () => listJobs(token) });
+  const [searchParams, setSearchParams] = useSearchParams();
+  const selectedDataset = searchParams.get("dataset") || "all";
+  const selectedVersion = searchParams.get("version") || "all";
+  const queryClient = useQueryClient();
 
-  const completedJobs = jobs.filter((j) => {
-    if (j.status !== "completed" || !j.evaluation_json?.fidelity) return false;
-    if (selectedDataset === "all") return true;
-    if (selectedDataset === "builtin") return j.dataset === null;
-    return j.dataset === selectedDataset;
+  function updateFilters(nextDataset: string, nextVersion = "all") {
+    const next = new URLSearchParams();
+    if (nextDataset && nextDataset !== "all") next.set("dataset", nextDataset);
+    if (nextVersion && nextVersion !== "all") next.set("version", nextVersion);
+    setSearchParams(next, { replace: true });
+  }
+
+  const { data: datasets = [] } = useQuery({
+    queryKey: ["datasets", ""],
+    queryFn: () => listDatasets(token),
   });
+
+  const { data: jobs = [] } = useQuery({
+    queryKey: ["jobs"],
+    queryFn: () => listJobs(token),
+    refetchInterval: (query) => {
+      const list = query.state.data ?? [];
+      return list.some((j) => ACTIVE_STATUSES.has(j.status)) ? 3000 : false;
+    },
+  });
+
+  const completedJobCount = useMemo(
+    () => jobs.filter((j) => j.status === "completed").length,
+    [jobs]
+  );
+  const prevCompletedCountRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (
+      prevCompletedCountRef.current !== null &&
+      completedJobCount !== prevCompletedCountRef.current
+    ) {
+      void queryClient.invalidateQueries({ queryKey: ["evaluations"] });
+    }
+    prevCompletedCountRef.current = completedJobCount;
+  }, [completedJobCount, queryClient]);
+
+  const {
+    data: evaluations = [],
+    isLoading,
+    isFetching,
+    error: evalLoadError,
+  } = useQuery({
+    queryKey: ["evaluations", selectedDataset, selectedVersion],
+    queryFn: () => listModelEvaluations(token, selectedDataset, selectedVersion),
+    refetchOnMount: "always",
+  });
+
+  const reevaluateMutation = useMutation({
+    mutationFn: () =>
+      runDatasetEvaluations(token, {
+        dataset: selectedDataset,
+        dataset_version: selectedVersion,
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["evaluations"] });
+      void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+    },
+  });
+
+  const versionOptions = useMemo(() => {
+    const versions = new Set<number>();
+    for (const ev of evaluations) {
+      if (typeof ev.dataset_version === "number" && ev.dataset_version > 0) {
+        versions.add(ev.dataset_version);
+      }
+    }
+    const dsObj = datasets.find((d) => d.id === selectedDataset);
+    if (dsObj?.metadata_version) {
+      versions.add(dsObj.metadata_version);
+    }
+    if (selectedVersion !== "all") {
+      const parsed = Number(selectedVersion);
+      if (Number.isInteger(parsed) && parsed > 0) versions.add(parsed);
+    }
+    return Array.from(versions).sort((a, b) => b - a);
+  }, [evaluations, datasets, selectedDataset, selectedVersion]);
+
+  const normalizedRows = useMemo(
+    () =>
+      evaluations.map((e) => {
+        const f = e.fidelity ?? {};
+        const jobId = String(e.job_id ?? e.id);
+        return {
+          id: e.id,
+          jobId,
+          modelName: e.model_name,
+          datasetName: e.dataset_name ?? "Dataset",
+          datasetVersion: e.dataset_version ?? e.metadata_version ?? 1,
+          trainingRows: e.training_row_count,
+          numRows: e.num_rows,
+          evaluationError: e.evaluation_error ?? null,
+          label: `${e.model_name} (${jobId.slice(0, 6)})`,
+          quality_overall: toNumericOrNull(e.quality_overall ?? f.quality_overall),
+          column_shapes: toNumericOrNull(e.column_shapes ?? f.column_shapes),
+          column_pair_trends: toNumericOrNull(e.column_pair_trends ?? f.column_pair_trends),
+          data_validity: toNumericOrNull(e.data_validity ?? f.data_validity),
+          wasserstein_mean: toNumericOrNull(e.wasserstein_mean ?? f.wasserstein_mean),
+          correlation_mae: toNumericOrNull(e.correlation_mae ?? f.correlation_mae),
+          rare_category_preservation: toNumericOrNull(
+            e.rare_category_preservation ?? f.rare_category_preservation
+          ),
+          missing_value_similarity: toNumericOrNull(
+            e.missing_value_similarity ?? f.missing_value_similarity
+          ),
+        };
+      }),
+    [evaluations]
+  );
+
+  const evalErrors = useMemo(
+    () =>
+      normalizedRows
+        .filter((r) => Boolean(r.evaluationError))
+        .map((r) => `${r.modelName} (${r.jobId.slice(0, 6)}): ${r.evaluationError}`),
+    [normalizedRows]
+  );
 
   // Preserve null for unavailable metrics so missing values are excluded rather than plotted as 0
-  const chartData = completedJobs.map((j) => {
-    const f = j.evaluation_json.fidelity ?? {};
-    return {
-      label: `${j.model_type_display} (${j.id.slice(0, 6)})`,
-      quality_overall: toNumericOrNull(f.quality_overall),
-      column_shapes: toNumericOrNull(f.column_shapes),
-      column_pair_trends: toNumericOrNull(f.column_pair_trends),
-    };
-  });
+  const chartData = normalizedRows.map((r) => ({
+    label: r.label,
+    quality_overall: r.quality_overall,
+    column_shapes: r.column_shapes,
+    column_pair_trends: r.column_pair_trends,
+  }));
 
   const hasQuality = chartData.some((d) => d.quality_overall !== null);
   const hasShapes = chartData.some((d) => d.column_shapes !== null);
   const hasPairs = chartData.some((d) => d.column_pair_trends !== null);
   const hasAnyChartMetric = hasQuality || hasShapes || hasPairs;
+
+  const hasMissingMetrics = normalizedRows.some(
+    (r) => r.quality_overall === null || r.evaluationError !== null
+  );
 
   return (
     <div className="space-y-6">
@@ -50,20 +174,82 @@ export function EvaluationPage({ token }: { token: string }) {
             Experiment-scoped SDMetrics fidelity, Wasserstein distance, correlation MAE, and missingness results.
           </p>
         </div>
-        <select
-          value={selectedDataset}
-          onChange={(e) => setSelectedDataset(e.target.value)}
-          className="px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
-        >
-          <option value="all">All Your Completed Experiments</option>
-          <option value="builtin">Built-in Student Academic Dataset</option>
-          {datasets.map((d) => (
-            <option key={d.id} value={d.id}>
-              {d.name} ({d.row_count} rows)
-            </option>
-          ))}
-        </select>
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="Select Dataset"
+            value={selectedDataset}
+            onChange={(e) => updateFilters(e.target.value, "all")}
+            className="px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
+          >
+            <option value="all">All Your Completed Experiments</option>
+            <option value="builtin">Built-in Student Academic Dataset</option>
+            {datasets.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.name} ({d.row_count} rows)
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Select Dataset Version"
+            value={selectedVersion}
+            onChange={(e) => updateFilters(selectedDataset, e.target.value)}
+            className="px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
+          >
+            <option value="all">All Versions</option>
+            {versionOptions.map((v) => (
+              <option key={v} value={String(v)}>
+                v{v}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            disabled={isFetching}
+            onClick={() => void queryClient.invalidateQueries({ queryKey: ["evaluations"] })}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer disabled:opacity-60"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isFetching ? "animate-spin" : ""}`} />
+            Refresh
+          </button>
+
+          {hasMissingMetrics && (
+            <button
+              type="button"
+              disabled={reevaluateMutation.isPending}
+              onClick={() => reevaluateMutation.mutate()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-xs font-semibold text-white cursor-pointer disabled:opacity-60"
+            >
+              {reevaluateMutation.isPending ? "Re-evaluating..." : "Re-evaluate Jobs"}
+            </button>
+          )}
+        </div>
       </div>
+
+      {evalLoadError && (
+        <div role="alert" className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs">
+          Failed to load model evaluations:{" "}
+          {evalLoadError instanceof Error ? evalLoadError.message : "Unknown error"}
+        </div>
+      )}
+
+      {evalErrors.length > 0 && (
+        <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs space-y-1">
+          <div className="flex items-center gap-2 font-semibold">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>
+              Some completed generation jobs had incomplete evaluation metrics (displayed as N/A below). Click
+              &quot;Re-evaluate Jobs&quot; to recompute from persisted CSV outputs.
+            </span>
+          </div>
+          {evalErrors.map((msg) => (
+            <div key={msg} className="pl-6 text-[11px] text-amber-800">
+              {msg}
+            </div>
+          ))}
+        </div>
+      )}
 
       {hasAnyChartMetric && (
         <section className="bg-white rounded-xl border border-slate-200 p-5">
@@ -97,7 +283,7 @@ export function EvaluationPage({ token }: { token: string }) {
             <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase">
               <tr>
                 <th className="px-4 py-3">Experiment / Model</th>
-                <th className="px-4 py-3">Dataset (Rows)</th>
+                <th className="px-4 py-3">Dataset (Version &amp; Rows)</th>
                 <th className="px-4 py-3">Overall Quality</th>
                 <th className="px-4 py-3">Column Shapes</th>
                 <th className="px-4 py-3">Pair Trends</th>
@@ -115,34 +301,34 @@ export function EvaluationPage({ token }: { token: string }) {
                     Loading experiment evaluations...
                   </td>
                 </tr>
-              ) : completedJobs.length === 0 ? (
+              ) : normalizedRows.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="px-4 py-6 text-slate-500">
                     No completed experiments found for this dataset selection. Run an experiment in Generate Synthetic.
                   </td>
                 </tr>
               ) : (
-                completedJobs.map((j) => {
-                  const f = j.evaluation_json.fidelity ?? {};
-                  return (
-                    <tr key={j.id}>
-                      <td className="px-4 py-3 font-semibold text-slate-900">
-                        {j.model_type_display} <span className="text-slate-400">({j.id.slice(0, 6)})</span>
-                      </td>
-                      <td className="px-4 py-3 text-slate-600">
-                        {j.dataset_name} ({j.training_row_count} → {j.num_rows})
-                      </td>
-                      <td className="px-4 py-3">{formatMetric(f.quality_overall)}</td>
-                      <td className="px-4 py-3">{formatMetric(f.column_shapes)}</td>
-                      <td className="px-4 py-3">{formatMetric(f.column_pair_trends)}</td>
-                      <td className="px-4 py-3">{formatMetric(f.data_validity)}</td>
-                      <td className="px-4 py-3">{formatMetric(f.wasserstein_mean)}</td>
-                      <td className="px-4 py-3">{formatMetric(f.correlation_mae)}</td>
-                      <td className="px-4 py-3">{formatMetric(f.rare_category_preservation)}</td>
-                      <td className="px-4 py-3">{formatMetric(f.missing_value_similarity)}</td>
-                    </tr>
-                  );
-                })
+                normalizedRows.map((row) => (
+                  <tr key={row.id}>
+                    <td className="px-4 py-3 font-semibold text-slate-900">
+                      {row.modelName} <span className="text-slate-400">({row.jobId.slice(0, 6)})</span>
+                    </td>
+                    <td className="px-4 py-3 text-slate-600">
+                      {row.datasetName} · v{row.datasetVersion}
+                      {row.trainingRows !== undefined && row.numRows !== undefined
+                        ? ` (${row.trainingRows} → ${row.numRows})`
+                        : ""}
+                    </td>
+                    <td className="px-4 py-3">{formatMetric(row.quality_overall)}</td>
+                    <td className="px-4 py-3">{formatMetric(row.column_shapes)}</td>
+                    <td className="px-4 py-3">{formatMetric(row.column_pair_trends)}</td>
+                    <td className="px-4 py-3">{formatMetric(row.data_validity)}</td>
+                    <td className="px-4 py-3">{formatMetric(row.wasserstein_mean)}</td>
+                    <td className="px-4 py-3">{formatMetric(row.correlation_mae)}</td>
+                    <td className="px-4 py-3">{formatMetric(row.rare_category_preservation)}</td>
+                    <td className="px-4 py-3">{formatMetric(row.missing_value_similarity)}</td>
+                  </tr>
+                ))
               )}
             </tbody>
           </table>
@@ -156,7 +342,8 @@ export function EvaluationPage({ token }: { token: string }) {
           <strong>Pair Trends</strong>, <strong>Data Validity</strong>, <strong>Rare Category Preservation</strong>, and{" "}
           <strong>Missing Similarity</strong> range from 0.0 to 1.0 (higher is closer to real training data).{" "}
           <strong>Normalized Wasserstein Distance</strong> and <strong>Correlation MAE</strong> measure distribution and
-          correlation drift (lower is better; marked <em>Unavailable</em> if fewer than 2 numerical columns exist).
+          correlation drift (lower is better; marked <em>N/A</em> when unavailable or fewer than 2 numerical columns
+          exist).
         </div>
       </section>
     </div>

@@ -242,36 +242,39 @@ describe("Authentication & Protected Routing", () => {
     });
   });
 
-  it("displays Unavailable for null fidelity metrics on EvaluationPage instead of plotting or printing zero", async () => {
+  it("displays N/A for null fidelity metrics on EvaluationPage instead of plotting or printing zero", async () => {
     const fetchMock = vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes("/datasets/")) {
         return Promise.resolve(new Response("[]", { status: 200 }));
       }
-      if (url.includes("/jobs/")) {
+      if (url.includes("/evaluations/")) {
         return Promise.resolve(
           new Response(
             JSON.stringify([
               {
                 id: "job-fid-1",
+                job_id: "job-fid-1",
                 dataset: null,
                 dataset_name: "SingleNum",
-                model_type_display: "TVAE",
+                dataset_version: 1,
+                model_name: "TVAE",
                 status: "completed",
                 training_row_count: 100,
                 num_rows: 100,
-                evaluation_json: {
-                  fidelity: {
-                    quality_overall: 0.88,
-                    column_shapes: 0.91,
-                    column_pair_trends: null,
-                    data_validity: 1.0,
-                    wasserstein_mean: 0.042,
-                    correlation_mae: null,
-                    rare_category_preservation: 0.95,
-                    missing_value_similarity: 1.0,
-                  },
-                },
+                quality_overall: 0.88,
+                column_shapes: 0.91,
+                column_pair_trends: null,
+                data_validity: 1.0,
+                data_structure: 1.0,
+                wasserstein_mean: 0.042,
+                correlation_mae: null,
+                rare_category_preservation: 0.95,
+                missing_value_similarity: 1.0,
+                new_row_synthesis: 1.0,
+                dcr_baseline_protection: 0.65,
+                disclosure_protection: null,
+                evaluated_at: "2026-12-04T10:00:00Z",
               },
             ]),
             { status: 200 }
@@ -283,14 +286,143 @@ describe("Authentication & Protected Routing", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     renderWithQuery(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={["/evaluation"]}>
         <EvaluationPage token="test-token" />
       </MemoryRouter>
     );
 
     await waitFor(() => {
-      expect(screen.getAllByText("Unavailable").length).toBeGreaterThanOrEqual(2);
+      expect(screen.getAllByText("N/A").length).toBeGreaterThanOrEqual(2);
       expect(screen.getByText("0.0420")).toBeInTheDocument();
+    });
+  });
+
+  it("renders all 3 models for an uploaded dataset, switches datasets, preserves URL filter on refresh, and refreshes when jobs complete", async () => {
+    const ds1Id = "ds-retail-1";
+    const ds2Id = "ds-other-2";
+    let jobPollCount = 0;
+    let ds1CompletedCount = 3;
+
+    const makeEval = (
+      id: string,
+      dataset: string,
+      datasetName: string,
+      modelName: string,
+      quality: number | null,
+      evalError: string | null = null
+    ) => ({
+      id,
+      job_id: id,
+      dataset,
+      dataset_name: datasetName,
+      dataset_version: 2,
+      model_name: modelName,
+      status: "completed",
+      training_row_count: 1200,
+      num_rows: 500,
+      evaluation_error: evalError,
+      quality_overall: quality,
+      column_shapes: quality !== null ? quality + 0.01 : null,
+      column_pair_trends: quality !== null ? quality - 0.02 : null,
+      data_validity: quality !== null ? 1.0 : null,
+      data_structure: quality !== null ? 1.0 : null,
+      wasserstein_mean: quality !== null ? 0.031 : null,
+      correlation_mae: quality !== null ? 0.019 : null,
+      rare_category_preservation: quality !== null ? 0.92 : null,
+      missing_value_similarity: quality !== null ? 1.0 : null,
+      new_row_synthesis: 1.0,
+      dcr_baseline_protection: 0.7,
+      disclosure_protection: null,
+      evaluated_at: "2026-12-04T10:00:00Z",
+    });
+
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/datasets/")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              { id: ds1Id, name: "Customer transactions", row_count: 1200, metadata_version: 2 },
+              { id: ds2Id, name: "Health records", row_count: 300, metadata_version: 1 },
+            ]),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.includes("/jobs/")) {
+        jobPollCount += 1;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify(
+              Array.from({ length: ds1CompletedCount }, (_, idx) => ({
+                id: `job-${idx + 1}`,
+                dataset: ds1Id,
+                status: "completed",
+              }))
+            ),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.includes(`/evaluations/?dataset=${ds1Id}`)) {
+        const list = [
+          makeEval("job-1", ds1Id, "Customer transactions", "Gaussian Copula", 0.8712),
+          makeEval("job-2", ds1Id, "Customer transactions", "CTGAN", 0.7435),
+          makeEval("job-3", ds1Id, "Customer transactions", "TVAE", null, "Prior datetime parse error"),
+        ];
+        if (ds1CompletedCount >= 4) {
+          list.push(makeEval("job-4", ds1Id, "Customer transactions", "TVAE (Retry)", 0.8123));
+        }
+        return Promise.resolve(new Response(JSON.stringify(list), { status: 200 }));
+      }
+      if (url.includes(`/evaluations/?dataset=${ds2Id}`)) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([makeEval("job-other", ds2Id, "Health records", "Gaussian Copula", 0.915)]),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response("[]", { status: 200 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    // 1. Navigating to /evaluation?dataset=ds-retail-1 renders all 3 models (including job with missing metrics as N/A)
+    const firstMount = renderWithQuery(
+      <MemoryRouter initialEntries={[`/evaluation?dataset=${ds1Id}`]}>
+        <EvaluationPage token="test-token" />
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/Gaussian Copula/)).toBeInTheDocument();
+      expect(screen.getByText("0.8712")).toBeInTheDocument();
+      expect(screen.getByText("0.7435")).toBeInTheDocument();
+      expect(screen.getAllByText(/TVAE/).length).toBeGreaterThanOrEqual(1);
+      expect(screen.getByText(/Prior datetime parse error/)).toBeInTheDocument();
+      expect(screen.getAllByText("N/A").length).toBeGreaterThanOrEqual(1);
+    });
+
+    // 2. Selecting another dataset fetches only ds-other-2's experiment
+    fireEvent.change(screen.getByLabelText("Select Dataset"), { target: { value: ds2Id } });
+    await waitFor(() => {
+      expect(screen.getByText("0.9150")).toBeInTheDocument();
+      expect(screen.queryByText("0.8712")).not.toBeInTheDocument();
+    });
+
+    // 3. Simulate browser page refresh with persisted URL dataset param & updated completed jobs
+    firstMount.unmount();
+    ds1CompletedCount = 4;
+    renderWithQuery(
+      <MemoryRouter initialEntries={[`/evaluation?dataset=${ds1Id}`]}>
+        <EvaluationPage token="test-token" />
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("0.8712")).toBeInTheDocument();
+      expect(screen.getByText("0.8123")).toBeInTheDocument();
+      expect(jobPollCount).toBeGreaterThanOrEqual(2);
     });
   });
 });

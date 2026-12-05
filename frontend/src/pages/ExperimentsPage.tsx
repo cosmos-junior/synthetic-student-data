@@ -23,19 +23,24 @@ export function ExperimentsPage({ token }: { token: string }) {
     mutationFn: (id: string) => rerunJob(token, id),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["evaluations"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard-summary"] });
     },
   });
 
   const cancelMutation = useMutation({
     mutationFn: (id: string) => cancelJob(token, id),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["jobs"] }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["evaluations"] });
+    },
   });
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => deleteJob(token, id),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["evaluations"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard-summary"] });
     },
   });

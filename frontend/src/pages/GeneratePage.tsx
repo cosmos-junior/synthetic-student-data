@@ -57,6 +57,7 @@ export function GeneratePage({ token }: { token: string }) {
 
       setCompletedJobs(jobs);
       await queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      await queryClient.invalidateQueries({ queryKey: ["evaluations"] });
       await queryClient.invalidateQueries({ queryKey: ["dashboard-summary"] });
 
       const firstCompleted = jobs.find((j) => j.status === "completed");

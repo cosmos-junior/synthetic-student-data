@@ -1,9 +1,11 @@
 """Dataset validation, CSV formula-injection protection, profiling, and SDV metadata helpers."""
 
+import copy
 import csv
 import hashlib
 import io
 import re
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -331,6 +333,72 @@ def build_metadata_warnings(
     return warnings_list
 
 
+COMMON_DATETIME_FORMATS = (
+    "%Y-%m-%d",
+    "%Y/%m/%d",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%d %H:%M:%S.%f",
+    "%Y-%m-%dT%H:%M:%S.%f",
+    "%d/%m/%Y",
+    "%m/%d/%Y",
+    "%d-%m-%Y",
+    "%m-%d-%Y",
+)
+
+
+def infer_datetime_format(series: pd.Series) -> str:
+    """Infer a strftime format string for a datetime or date-string Series."""
+    if pd.api.types.is_datetime64_any_dtype(series):
+        clean = series.dropna()
+        if not clean.empty and ((clean.dt.hour != 0).any() or (clean.dt.minute != 0).any() or (clean.dt.second != 0).any()):
+            return "%Y-%m-%d %H:%M:%S"
+        return "%Y-%m-%d"
+
+    sample = series.dropna().astype(str).head(50)
+    if sample.empty:
+        return "%Y-%m-%d"
+
+    for fmt in COMMON_DATETIME_FORMATS:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            parsed = pd.to_datetime(sample, format=fmt, errors="coerce")
+        if float(parsed.notna().mean()) >= 0.85:
+            return fmt
+    return "%Y-%m-%d"
+
+
+def prepare_sdmetrics_inputs(
+    real_data: pd.DataFrame,
+    synthetic_data: pd.DataFrame,
+    metadata_dict: dict[str, Any],
+    table_name: str = "records",
+    holdout_data: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any], pd.DataFrame | None]:
+    """Ensure datetime columns have metadata datetime_format and parsed datetime64 dtypes for SDMetrics."""
+    meta = copy.deepcopy(metadata_dict)
+    r_df = real_data.copy()
+    s_df = synthetic_data.copy()
+    h_df = holdout_data.copy() if holdout_data is not None else None
+
+    cols_meta = meta.get("tables", {}).get(table_name, {}).get("columns", {})
+    for col, col_meta in cols_meta.items():
+        if col_meta.get("sdtype") != "datetime":
+            continue
+        if col in r_df.columns and not col_meta.get("datetime_format"):
+            col_meta["datetime_format"] = infer_datetime_format(r_df[col])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            if col in r_df.columns and not pd.api.types.is_datetime64_any_dtype(r_df[col]):
+                r_df[col] = pd.to_datetime(r_df[col], errors="coerce")
+            if col in s_df.columns and not pd.api.types.is_datetime64_any_dtype(s_df[col]):
+                s_df[col] = pd.to_datetime(s_df[col], errors="coerce")
+            if h_df is not None and col in h_df.columns and not pd.api.types.is_datetime64_any_dtype(h_df[col]):
+                h_df[col] = pd.to_datetime(h_df[col], errors="coerce")
+
+    return r_df, s_df, meta, h_df
+
+
 def build_sdv_metadata(
     df: pd.DataFrame,
     table_name: str = "records",
@@ -347,6 +415,25 @@ def build_sdv_metadata(
         valid_sdtypes = {"numerical", "categorical", "ordinal", "datetime", "boolean", "id"}
         for col, sdtype in column_overrides.items():
             if col in df.columns and sdtype in valid_sdtypes:
-                metadata.update_column(col, table_name=table_name, sdtype=sdtype)
+                if sdtype == "datetime":
+                    metadata.update_column(
+                        col,
+                        table_name=table_name,
+                        sdtype="datetime",
+                        datetime_format=infer_datetime_format(df[col]),
+                    )
+                else:
+                    metadata.update_column(col, table_name=table_name, sdtype=sdtype)
+
+    cols_meta = metadata.to_dict().get("tables", {}).get(table_name, {}).get("columns", {})
+    for col, col_meta in cols_meta.items():
+        if col_meta.get("sdtype") == "datetime" and not col_meta.get("datetime_format") and col in df.columns:
+            metadata.update_column(
+                col,
+                table_name=table_name,
+                sdtype="datetime",
+                datetime_format=infer_datetime_format(df[col]),
+            )
+
     metadata.validate()
     return metadata

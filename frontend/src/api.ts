@@ -8,6 +8,7 @@ import type {
   JobPreview,
   MLTargetRecommendation,
   MLUtilityEvaluation,
+  ModelEvaluationRecord,
   ModelType,
   UserProfile,
   Workspace,
@@ -232,8 +233,30 @@ export function listEvaluations(token: string): Promise<EvaluationResult[]> {
   return request<EvaluationResult[]>("/evaluations/", token);
 }
 
+export function listModelEvaluations(
+  token: string,
+  datasetId?: string,
+  datasetVersion?: string
+): Promise<ModelEvaluationRecord[]> {
+  const sp = new URLSearchParams();
+  if (datasetId) sp.set("dataset", datasetId);
+  if (datasetVersion && datasetVersion !== "all") sp.set("dataset_version", datasetVersion);
+  const query = sp.toString() ? `?${sp.toString()}` : "?dataset=all";
+  return request<ModelEvaluationRecord[]>(`/evaluations/${query}`, token);
+}
+
 export function runEvaluations(token: string): Promise<EvaluationResult[]> {
   return request<EvaluationResult[]>("/evaluations/run/", token, { method: "POST" });
+}
+
+export function runDatasetEvaluations(
+  token: string,
+  payload: { dataset?: string; dataset_version?: string; job_ids?: string[] }
+): Promise<ModelEvaluationRecord[]> {
+  return request<ModelEvaluationRecord[]>("/evaluations/run/", token, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
 
 export function listMlUtilityEvaluations(

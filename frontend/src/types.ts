@@ -136,7 +136,8 @@ export interface GenerationJob {
     programme_counts?: Record<string, number>;
   };
   evaluation_json: {
-    fidelity?: Record<string, number>;
+    evaluation_error?: string;
+    fidelity?: Record<string, number | null>;
     privacy?: Record<string, number | string | null>;
     ml_utility?: {
       target_column?: string;
@@ -189,6 +190,52 @@ export interface EvaluationResult {
   status_macro_f1: number;
   final_score_r2: number;
   final_score_rmse: number;
+  evaluated_at: string;
+}
+
+export interface ModelEvaluationRecord {
+  id: string;
+  job_id?: string;
+  dataset: string | null;
+  dataset_name: string;
+  dataset_version: number;
+  metadata_version?: number;
+  dataset_fingerprint?: string;
+  model_type?: ModelType | string;
+  model_name: string;
+  status?: string;
+  training_row_count?: number;
+  num_rows?: number;
+  random_seed?: number;
+  output_file?: string;
+  evaluation_error?: string | null;
+  fidelity?: Record<string, number | null> | null;
+  privacy?: Record<string, number | string | null> | null;
+  ml_utility?: Record<string, unknown> | null;
+  suitability_assessment?: Record<string, unknown> | null;
+  quality_overall: number | null;
+  column_shapes: number | null;
+  column_pair_trends: number | null;
+  data_validity: number | null;
+  data_structure: number | null;
+  wasserstein_mean?: number | null;
+  correlation_mae?: number | null;
+  rare_category_preservation?: number | null;
+  missing_value_similarity?: number | null;
+  new_row_synthesis: number | null;
+  dcr_baseline_protection: number | null;
+  disclosure_protection: number | null;
+  dcr_mean?: number | null;
+  dcr_min?: number | null;
+  dcr_p05?: number | null;
+  exact_duplicate_rate?: number | null;
+  near_duplicate_rate?: number | null;
+  membership_inference_risk?: number | null;
+  privacy_risk_label?: string;
+  status_accuracy?: number | null;
+  status_macro_f1?: number | null;
+  final_score_r2?: number | null;
+  final_score_rmse?: number | null;
   evaluated_at: string;
 }
 

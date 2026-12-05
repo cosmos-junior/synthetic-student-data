@@ -7,6 +7,8 @@ import pandas as pd
 from scipy.stats import wasserstein_distance
 from sdmetrics.reports import DiagnosticReport, QualityReport
 
+from src.synthetic_data.profiling import prepare_sdmetrics_inputs
+
 
 def compute_numerical_fidelity_details(
     real_data: pd.DataFrame,
@@ -58,6 +60,7 @@ def compute_categorical_and_rare_preservation(
     cat_cols = [
         c for c in real_data.columns
         if c in synthetic_data.columns
+        and not pd.api.types.is_datetime64_any_dtype(real_data[c])
         and (
             not pd.api.types.is_numeric_dtype(real_data[c])
             or pd.api.types.is_bool_dtype(real_data[c])
@@ -127,21 +130,24 @@ def evaluate_statistical_fidelity(
 ) -> dict[str, Any]:
     """Compute SDMetrics QualityReport/DiagnosticReport plus distributional & correlation metrics."""
 
-    real_tables = {table_name: real_data}
-    synth_tables = {table_name: synthetic_data}
+    real_prep, synth_prep, prep_meta, _ = prepare_sdmetrics_inputs(
+        real_data, synthetic_data, metadata_dict, table_name=table_name
+    )
+    real_tables = {table_name: real_prep}
+    synth_tables = {table_name: synth_prep}
 
     quality_report = QualityReport()
-    quality_report.generate(real_tables, synth_tables, metadata_dict, verbose=False)
+    quality_report.generate(real_tables, synth_tables, prep_meta, verbose=False)
     quality_props = quality_report.get_properties().set_index("Property")["Score"]
 
     diagnostic_report = DiagnosticReport()
-    diagnostic_report.generate(real_tables, synth_tables, metadata_dict, verbose=False)
+    diagnostic_report.generate(real_tables, synth_tables, prep_meta, verbose=False)
     diag_props = diagnostic_report.get_properties().set_index("Property")["Score"]
 
-    num_details, wasserstein_mean = compute_numerical_fidelity_details(real_data, synthetic_data)
-    cat_details, rare_preservation = compute_categorical_and_rare_preservation(real_data, synthetic_data)
-    corr_mae = compute_correlation_mae(real_data, synthetic_data)
-    missing_sim = compute_missing_value_similarity(real_data, synthetic_data)
+    num_details, wasserstein_mean = compute_numerical_fidelity_details(real_prep, synth_prep)
+    cat_details, rare_preservation = compute_categorical_and_rare_preservation(real_prep, synth_prep)
+    corr_mae = compute_correlation_mae(real_prep, synth_prep)
+    missing_sim = compute_missing_value_similarity(real_prep, synth_prep)
 
     return {
         "quality_overall": round(float(quality_report.get_score()), 4),

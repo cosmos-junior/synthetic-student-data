@@ -19,7 +19,8 @@ export function PrivacyPage({ token }: { token: string }) {
   const { data: jobs = [], isLoading } = useQuery({ queryKey: ["jobs"], queryFn: () => listJobs(token) });
 
   const completedJobs = jobs.filter((j) => {
-    if (j.status !== "completed" || !j.evaluation_json?.privacy) return false;
+    if (j.status !== "completed") return false;
+    if (!j.evaluation_json?.privacy && !j.evaluation_json?.evaluation_error) return false;
     if (selectedDataset === "all") return true;
     if (selectedDataset === "builtin") return j.dataset === null;
     return j.dataset === selectedDataset;
@@ -182,7 +183,7 @@ export function PrivacyPage({ token }: { token: string }) {
                               p.mia_precision,
                               2
                             )}, Rec=${formatMetric(p.mia_recall, 2)})`
-                          : String(p.mia_note ?? "Unavailable")}
+                          : String(p.mia_note ?? j.evaluation_json?.evaluation_error ?? "Unavailable")}
                       </td>
                     </tr>
                   );

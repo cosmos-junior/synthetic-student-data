@@ -42,6 +42,7 @@ from .serializers import (
 from .services import (
     _apply_preprocessing,
     build_experiment_pdf_report,
+    evaluate_existing_job,
     ingest_uploaded_dataset,
     log_audit_event,
 )
@@ -647,19 +648,139 @@ class MLUtilityRunView(APIView):
         )
 
 
+def _serialize_job_evaluation(job: GenerationJob) -> dict:
+    """Serialize persisted evaluation metrics directly from GenerationJob.evaluation_json."""
+    ej = job.evaluation_json if isinstance(job.evaluation_json, dict) else {}
+    fidelity = ej.get("fidelity") if isinstance(ej.get("fidelity"), dict) else {}
+    privacy = ej.get("privacy") if isinstance(ej.get("privacy"), dict) else {}
+    ml_utility = ej.get("ml_utility") if isinstance(ej.get("ml_utility"), dict) else {}
+    trtr = ml_utility.get("trtr") if isinstance(ml_utility.get("trtr"), dict) else {}
+    tstr = ml_utility.get("tstr") if isinstance(ml_utility.get("tstr"), dict) else {}
+
+    return {
+        "id": str(job.id),
+        "job_id": str(job.id),
+        "dataset": str(job.dataset_id) if job.dataset_id else None,
+        "dataset_name": job.dataset.name if job.dataset else "Built-in Student Training Data",
+        "dataset_version": job.metadata_version,
+        "metadata_version": job.metadata_version,
+        "dataset_fingerprint": job.dataset_fingerprint,
+        "model_type": job.model_type,
+        "model_name": job.get_model_type_display(),
+        "status": job.status,
+        "training_row_count": job.training_row_count,
+        "num_rows": job.num_rows,
+        "random_seed": job.random_seed,
+        "output_file": job.output_file,
+        "evaluation_error": ej.get("evaluation_error") or None,
+        "fidelity": fidelity or None,
+        "privacy": privacy or None,
+        "ml_utility": ml_utility or None,
+        "suitability_assessment": ej.get("suitability_assessment") or None,
+        "quality_overall": fidelity.get("quality_overall"),
+        "column_shapes": fidelity.get("column_shapes"),
+        "column_pair_trends": fidelity.get("column_pair_trends"),
+        "data_validity": fidelity.get("data_validity"),
+        "data_structure": fidelity.get("data_structure"),
+        "wasserstein_mean": fidelity.get("wasserstein_mean"),
+        "correlation_mae": fidelity.get("correlation_mae"),
+        "rare_category_preservation": fidelity.get("rare_category_preservation"),
+        "missing_value_similarity": fidelity.get("missing_value_similarity"),
+        "new_row_synthesis": privacy.get("new_row_synthesis"),
+        "dcr_baseline_protection": privacy.get("dcr_baseline_protection"),
+        "disclosure_protection": privacy.get("disclosure_protection"),
+        "dcr_mean": privacy.get("dcr_mean"),
+        "dcr_min": privacy.get("dcr_min"),
+        "dcr_p05": privacy.get("dcr_p05"),
+        "exact_duplicate_rate": privacy.get("exact_duplicate_rate"),
+        "near_duplicate_rate": privacy.get("near_duplicate_rate"),
+        "membership_inference_risk": privacy.get("membership_inference_risk"),
+        "privacy_risk_label": privacy.get("privacy_risk_label") or "",
+        "status_accuracy": tstr.get("status_accuracy") if tstr.get("status_accuracy") is not None else trtr.get("status_accuracy"),
+        "status_macro_f1": tstr.get("status_macro_f1") if tstr.get("status_macro_f1") is not None else trtr.get("status_macro_f1"),
+        "final_score_r2": tstr.get("final_score_r2") if tstr.get("final_score_r2") is not None else trtr.get("final_score_r2"),
+        "final_score_rmse": tstr.get("final_score_rmse") if tstr.get("final_score_rmse") is not None else trtr.get("final_score_rmse"),
+        "evaluated_at": job.completed_at or job.created_at,
+    }
+
+
+def _filter_completed_evaluation_jobs(request, dataset_param: str | None, version_param: str | None):
+    """Query completed GenerationJobs scoped by authenticated ownership, dataset, and metadata version."""
+    qs = GenerationJob.objects.select_related("dataset", "created_by").filter(
+        status=GenerationJob.Status.COMPLETED
+    )
+    if not request.user.is_staff:
+        qs = qs.filter(created_by=request.user)
+
+    if dataset_param == "builtin":
+        qs = qs.filter(dataset__isnull=True)
+    elif dataset_param and dataset_param != "all":
+        uuid.UUID(str(dataset_param))
+        qs = qs.filter(dataset_id=dataset_param)
+
+    if version_param and version_param != "all":
+        qs = qs.filter(metadata_version=int(version_param))
+
+    return qs.order_by("-completed_at", "-created_at")
+
+
 class EvaluationResultListView(APIView):
-    """List comparative benchmark evaluation metrics."""
+    """List persisted model evaluations from user-owned completed GenerationJobs."""
 
     def get(self, request):
+        dataset_param = request.query_params.get("dataset")
+        version_param = request.query_params.get("dataset_version") or request.query_params.get("metadata_version")
+        try:
+            jobs_qs = _filter_completed_evaluation_jobs(request, dataset_param, version_param)
+        except ValueError:
+            return Response(
+                {"detail": "Invalid dataset UUID or dataset_version parameter."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if dataset_param is not None or version_param is not None or jobs_qs.exists():
+            return Response([_serialize_job_evaluation(job) for job in jobs_qs])
+
         queryset = EvaluationResult.objects.all()
         serializer = EvaluationResultSerializer(queryset, many=True)
         return Response(serializer.data)
 
 
 class RunEvaluationView(APIView):
-    """Trigger comparative evaluation and persist updated results."""
+    """Trigger re-evaluation of completed dataset jobs or comparative benchmark evaluation."""
 
     def post(self, request):
+        payload = request.data if isinstance(request.data, dict) else {}
+        dataset_param = payload.get("dataset")
+        version_param = payload.get("dataset_version") or payload.get("metadata_version")
+        job_ids = payload.get("job_ids")
+
+        if dataset_param is not None or version_param is not None or job_ids:
+            try:
+                jobs_qs = _filter_completed_evaluation_jobs(
+                    request,
+                    str(dataset_param) if dataset_param is not None else None,
+                    str(version_param) if version_param is not None else None,
+                )
+                if job_ids:
+                    parsed_ids = [str(uuid.UUID(str(jid))) for jid in job_ids]
+                    jobs_qs = jobs_qs.filter(id__in=parsed_ids)
+            except ValueError:
+                return Response(
+                    {"detail": "Invalid dataset UUID, job_ids, or dataset_version parameter."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            refreshed = []
+            for job in jobs_qs:
+                try:
+                    evaluate_existing_job(job)
+                except Exception as exc:
+                    job.evaluation_json = {"evaluation_error": str(exc)}
+                    job.save(update_fields=["evaluation_json"])
+                refreshed.append(_serialize_job_evaluation(job))
+            return Response(refreshed, status=status.HTTP_200_OK)
+
         run_comparative_evaluation_task.delay()
         results = EvaluationResult.objects.all()
         serializer = EvaluationResultSerializer(results, many=True)

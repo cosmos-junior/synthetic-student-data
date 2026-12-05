@@ -10,6 +10,7 @@ from .evaluation_service import (
 from .generation_service import (
     _build_synthesizer_factory,
     build_synthesizer_factory,
+    evaluate_existing_job,
     execute_generation_job,
 )
 from .ml_utility_service import run_ml_utility_evaluation
@@ -23,6 +24,7 @@ __all__ = [
     "build_experiment_pdf_report",
     "build_suitability_assessment",
     "build_synthesizer_factory",
+    "evaluate_existing_job",
     "evaluate_privacy_risk",
     "evaluate_statistical_fidelity",
     "execute_generation_job",

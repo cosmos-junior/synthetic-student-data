@@ -20,6 +20,8 @@ from sklearn.neighbors import NearestNeighbors
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+from src.synthetic_data.profiling import prepare_sdmetrics_inputs
+
 
 QUASI_IDENTIFIERS = ["age", "gender", "programme", "year_of_study"]
 SENSITIVE_COLUMNS = ["grade", "academic_status"]
@@ -57,15 +59,28 @@ def compute_nn_distances_with_dim(
     Scaling and encoding are fitted strictly on reference_df so query records never
     influence preprocessing parameters.
     """
-    num_cols = [
-        c for c in reference_df.columns
-        if pd.api.types.is_numeric_dtype(reference_df[c]) and not pd.api.types.is_bool_dtype(reference_df[c])
-    ]
-    cat_cols = [c for c in reference_df.columns if c not in num_cols]
-
-    preprocessor = _build_distance_preprocessor(num_cols, cat_cols)
     ref_clean = reference_df.copy()
     qry_clean = query_df.copy()
+    for c in list(ref_clean.columns):
+        if pd.api.types.is_datetime64_any_dtype(ref_clean[c]):
+            ref_dt = ref_clean[c].dt.tz_localize(None) if getattr(ref_clean[c].dt, "tz", None) else ref_clean[c]
+            ref_clean[c] = (ref_dt - pd.Timestamp("1970-01-01")) / pd.Timedelta(seconds=1)
+            if c in qry_clean.columns:
+                q_series = (
+                    qry_clean[c]
+                    if pd.api.types.is_datetime64_any_dtype(qry_clean[c])
+                    else pd.to_datetime(qry_clean[c], errors="coerce")
+                )
+                q_dt = q_series.dt.tz_localize(None) if getattr(q_series.dt, "tz", None) else q_series
+                qry_clean[c] = (q_dt - pd.Timestamp("1970-01-01")) / pd.Timedelta(seconds=1)
+
+    num_cols = [
+        c for c in ref_clean.columns
+        if pd.api.types.is_numeric_dtype(ref_clean[c]) and not pd.api.types.is_bool_dtype(ref_clean[c])
+    ]
+    cat_cols = [c for c in ref_clean.columns if c not in num_cols]
+
+    preprocessor = _build_distance_preprocessor(num_cols, cat_cols)
     for c in cat_cols:
         ref_clean[c] = ref_clean[c].astype(object).where(ref_clean[c].notna(), "MISSING").astype(str)
         qry_clean[c] = qry_clean[c].astype(object).where(qry_clean[c].notna(), "MISSING").astype(str)
@@ -222,26 +237,34 @@ def evaluate_privacy_risk(
 ) -> dict[str, Any]:
     """Compute SDMetrics privacy indicators, nearest-neighbor DCR, duplicate rates, and empirical MIA."""
 
+    real_prep, synth_prep, prep_meta, holdout_prep = prepare_sdmetrics_inputs(
+        real_data,
+        synthetic_data,
+        metadata_dict,
+        table_name=table_name,
+        holdout_data=holdout_data,
+    )
+
     new_row_score = NewRowSynthesis.compute(
-        real_data=real_data,
-        synthetic_data=synthetic_data,
-        metadata=metadata_dict,
+        real_data=real_prep,
+        synthetic_data=synth_prep,
+        metadata=prep_meta,
         table_name=table_name,
     )
     dcr_score = DCRBaselineProtection.compute(
-        real_data=real_data,
-        synthetic_data=synthetic_data,
-        metadata=metadata_dict,
+        real_data=real_prep,
+        synthetic_data=synth_prep,
+        metadata=prep_meta,
         table_name=table_name,
     )
 
-    known_cols = [c for c in (known_columns or QUASI_IDENTIFIERS) if c in real_data.columns]
-    sens_cols = [c for c in (sensitive_columns or SENSITIVE_COLUMNS) if c in real_data.columns]
+    known_cols = [c for c in (known_columns or QUASI_IDENTIFIERS) if c in real_prep.columns]
+    sens_cols = [c for c in (sensitive_columns or SENSITIVE_COLUMNS) if c in real_prep.columns]
     if known_cols and sens_cols:
         disclosure_score = float(
             DisclosureProtection.compute(
-                real_data=real_data,
-                synthetic_data=synthetic_data,
+                real_data=real_prep,
+                synthetic_data=synth_prep,
                 known_column_names=known_cols,
                 sensitive_column_names=sens_cols,
             )
@@ -249,16 +272,16 @@ def evaluate_privacy_risk(
     else:
         disclosure_score = None
 
-    common_cols = [c for c in real_data.columns if c in synthetic_data.columns]
+    common_cols = [c for c in real_prep.columns if c in synth_prep.columns]
     nn_distances, n_encoded_features = compute_nn_distances_with_dim(
-        real_data[common_cols], synthetic_data[common_cols]
+        real_prep[common_cols], synth_prep[common_cols]
     )
     exact_dup_rate = float(np.mean(nn_distances <= 1e-6))
     near_dup_rate = float(np.mean(nn_distances <= near_duplicate_threshold))
 
-    if holdout_data is not None:
+    if holdout_prep is not None:
         mia_results = evaluate_membership_inference(
-            real_data, holdout_data, synthetic_data, random_seed=random_seed
+            real_prep, holdout_prep, synth_prep, random_seed=random_seed
         )
     else:
         mia_results = {

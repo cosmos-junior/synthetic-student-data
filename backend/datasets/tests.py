@@ -668,3 +668,150 @@ class DatasetAPITests(APITestCase):
         if p.exists():
             p.unlink()
         self.client.delete(reverse("institutional-dataset-detail", args=[dataset_id]))
+
+    def test_model_evaluation_endpoint_for_uploaded_datetime_dataset_versions_and_isolation(self):
+        self.client.force_authenticate(user=self.user)
+
+        # Dataset A with string datetime column + id + numerical/categorical features
+        lines_a = ["customer_id,transaction_date,region,amount,quantity"]
+        for i in range(40):
+            day = (i % 28) + 1
+            region = "Nairobi" if i % 2 == 0 else "Mombasa"
+            lines_a.append(f"CUST{i:04d},2025-03-{day:02d},{region},{500 + i * 15},{(i % 5) + 1}")
+        upload_a = SimpleUploadedFile("RetailTransactions.csv", "\n".join(lines_a).encode("utf-8"), content_type="text/csv")
+
+        ds_a_resp = self.client.post(
+            reverse("institutional-dataset-list"),
+            {
+                "file": upload_a,
+                "name": "RetailTransactions",
+                "category": "institutional_generic",
+                "authorization_confirmed": "true",
+            },
+            format="multipart",
+        )
+        self.assertEqual(ds_a_resp.status_code, status.HTTP_201_CREATED)
+        ds_a_id = ds_a_resp.data["id"]
+
+        confirm_resp = self.client.post(
+            reverse("institutional-dataset-confirm-metadata", args=[ds_a_id]),
+            {
+                "column_overrides": {
+                    "customer_id": "id",
+                    "transaction_date": "datetime",
+                    "region": "categorical",
+                    "amount": "numerical",
+                    "quantity": "numerical",
+                },
+                "preprocessing_config": {"missing_strategy": "keep", "excluded_columns": []},
+            },
+            format="json",
+        )
+        self.assertEqual(confirm_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            confirm_resp.data["metadata_json"]["tables"]["records"]["columns"]["transaction_date"].get("datetime_format"),
+            "%Y-%m-%d",
+        )
+
+        # Dataset B for multi-dataset isolation testing
+        lines_b = ["cat,metric_a,metric_b"] + [f"{'X' if i % 2 == 0 else 'Y'},{10 + i},{20 + i}" for i in range(25)]
+        upload_b = SimpleUploadedFile("SecondDataset.csv", "\n".join(lines_b).encode("utf-8"), content_type="text/csv")
+        ds_b_resp = self.client.post(
+            reverse("institutional-dataset-list"),
+            {
+                "file": upload_b,
+                "name": "SecondDataset",
+                "category": "institutional_generic",
+                "authorization_confirmed": "true",
+            },
+            format="multipart",
+        )
+        self.assertEqual(ds_b_resp.status_code, status.HTTP_201_CREATED)
+        ds_b_id = ds_b_resp.data["id"]
+
+        batch_resp = self.client.post(
+            reverse("generation-job-batch"),
+            {
+                "dataset": ds_a_id,
+                "model_types": ["gaussian_copula", "ctgan", "tvae"],
+                "num_rows": 25,
+                "epochs": 3,
+                "batch_size": 10,
+                "random_seed": 42,
+            },
+            format="json",
+        )
+        self.assertEqual(batch_resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(len(batch_resp.data), 3)
+
+        job_b_resp = self.client.post(
+            reverse("generation-job-list"),
+            {"dataset": ds_b_id, "model_type": "gaussian_copula", "num_rows": 20, "random_seed": 42},
+            format="json",
+        )
+        self.assertEqual(job_b_resp.status_code, status.HTTP_201_CREATED)
+
+        # Verify all 3 jobs for Dataset A evaluated cleanly without datetime_format failure
+        eval_a = self.client.get(reverse("evaluation-list"), {"dataset": ds_a_id})
+        self.assertEqual(eval_a.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(eval_a.data), 3)
+        self.assertEqual(
+            {item["model_name"] for item in eval_a.data},
+            {"Gaussian Copula", "CTGAN", "TVAE"},
+        )
+        for item in eval_a.data:
+            job_obj = GenerationJob.objects.get(id=item["job_id"])
+            self.assertEqual(item["dataset"], ds_a_id)
+            self.assertEqual(item["dataset_version"], 2)
+            self.assertIsNone(item["evaluation_error"])
+            self.assertEqual(item["quality_overall"], job_obj.evaluation_json["fidelity"]["quality_overall"])
+            self.assertIsNotNone(item["quality_overall"])
+            self.assertIsNotNone(item["data_validity"])
+
+        # Does NOT duplicate rows in EvaluationResult table
+        self.assertEqual(EvaluationResult.objects.count(), 0)
+
+        # Selecting Dataset B returns only its own experiment
+        eval_b = self.client.get(reverse("evaluation-list"), {"dataset": ds_b_id})
+        self.assertEqual(eval_b.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(eval_b.data), 1)
+        self.assertEqual(eval_b.data[0]["dataset"], ds_b_id)
+
+        # Dataset version filtering
+        self.assertEqual(len(self.client.get(reverse("evaluation-list"), {"dataset": ds_a_id, "dataset_version": 2}).data), 3)
+        self.assertEqual(len(self.client.get(reverse("evaluation-list"), {"dataset": ds_a_id, "dataset_version": 99}).data), 0)
+
+        # Other user cannot view owner's evaluations
+        self.client.force_authenticate(user=self.other_user)
+        self.assertEqual(len(self.client.get(reverse("evaluation-list"), {"dataset": ds_a_id}).data), 0)
+        self.assertEqual(len(self.client.get(reverse("evaluation-list"), {"dataset": "all"}).data), 0)
+
+        # Completed job with missing/errored evaluation_json is NOT excluded and can be re-evaluated
+        self.client.force_authenticate(user=self.user)
+        first_job = GenerationJob.objects.get(id=eval_a.data[0]["job_id"])
+        first_job.evaluation_json = {"evaluation_error": "Prior temporary error"}
+        first_job.save(update_fields=["evaluation_json"])
+
+        after_err = self.client.get(reverse("evaluation-list"), {"dataset": ds_a_id})
+        self.assertEqual(len(after_err.data), 3)
+        err_item = next(x for x in after_err.data if x["job_id"] == str(first_job.id))
+        self.assertIsNone(err_item["quality_overall"])
+        self.assertEqual(err_item["evaluation_error"], "Prior temporary error")
+
+        reeval = self.client.post(
+            reverse("evaluation-run"),
+            {"dataset": ds_a_id, "job_ids": [str(first_job.id)]},
+            format="json",
+        )
+        self.assertEqual(reeval.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(reeval.data), 1)
+        self.assertIsNone(reeval.data[0]["evaluation_error"])
+        self.assertIsNotNone(reeval.data[0]["quality_overall"])
+
+        for jid in [j["id"] for j in batch_resp.data] + [job_b_resp.data["id"]]:
+            j = GenerationJob.objects.get(id=jid)
+            p = Path(settings.PROJECT_ROOT) / j.output_file
+            if p.exists():
+                p.unlink()
+        self.client.delete(reverse("institutional-dataset-detail", args=[ds_a_id]))
+        self.client.delete(reverse("institutional-dataset-detail", args=[ds_b_id]))

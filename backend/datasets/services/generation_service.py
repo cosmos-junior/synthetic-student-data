@@ -65,6 +65,189 @@ def _check_cancelled(job: GenerationJob) -> bool:
     return job.status == GenerationJob.Status.CANCELLED
 
 
+def _resolve_job_dataset_context(job: GenerationJob) -> tuple[pd.DataFrame, pd.DataFrame, dict, pd.DataFrame, list[str], dict, str, bool, object]:
+    """Load and preprocess raw/modeling inputs and metadata for a GenerationJob."""
+    if job.dataset is not None:
+        source_path = settings.PROJECT_ROOT / job.dataset.file_path
+        raw_df = pd.read_csv(source_path)
+        prep_config = job.preprocessing_decisions or job.dataset.preprocessing_config or {}
+        training_df, prep_decisions = apply_preprocessing(raw_df, prep_config)
+        is_student_case = (
+            job.dataset.category == InstitutionalDataset.Category.STUDENT_ACADEMIC
+            and {"coursework_score", "exam_score", "final_score", "grade", "academic_status"}.issubset(
+                training_df.columns
+            )
+        )
+        id_cols = [
+            col for col, sdtype in job.dataset.column_overrides.items()
+            if sdtype == "id" and col in training_df.columns
+        ] or [c for c in job.dataset.profile_json.get("identifier_candidates", []) if c in training_df.columns]
+        table_name = "records"
+        model_df = training_df.drop(columns=id_cols, errors="ignore")
+        overrides = {
+            k: v for k, v in job.dataset.column_overrides.items()
+            if k in model_df.columns and v != "id"
+        }
+        metadata = build_sdv_metadata(model_df, table_name=table_name, column_overrides=overrides)
+        return raw_df, training_df, prep_decisions, model_df, id_cols, overrides, table_name, is_student_case, metadata
+
+    default_path = settings.PROJECT_ROOT / "data" / "processed" / "student_training_data.csv"
+    raw_df = pd.read_csv(default_path)
+    prep_config = {"missing_strategy": "keep", "excluded_columns": ["student_id"]}
+    training_df = raw_df.copy()
+    is_student_case = True
+    id_cols = ["student_id"]
+    table_name = "student_records"
+    model_df = training_df.copy()
+    overrides = {"year_of_study": "ordinal"}
+    return raw_df, training_df, prep_config, model_df, id_cols, overrides, table_name, is_student_case, None
+
+
+def _compute_job_evaluation_payload(
+    job: GenerationJob,
+    raw_df: pd.DataFrame,
+    model_df: pd.DataFrame,
+    synth_df: pd.DataFrame,
+    metadata,
+    overrides: dict,
+    id_cols: list[str],
+    prep_config: dict,
+    table_name: str,
+    is_student_case: bool,
+) -> dict:
+    """Run fidelity, leak-free privacy, and optional in-job ML utility evaluation."""
+    import datasets.services as svc_pkg
+
+    eval_real = model_df
+    eval_synth = synth_df.drop(columns=id_cols, errors="ignore")
+    eval_meta = (metadata or build_sdv_metadata(eval_real, table_name=table_name)).to_dict()
+
+    fidelity = svc_pkg.evaluate_statistical_fidelity(eval_real, eval_synth, eval_meta, table_name=table_name)
+
+    # Leak-free privacy evaluation: split raw data FIRST into member train and non-member holdout,
+    # fit preprocessing/metadata/synthesizer strictly on member records, and evaluate on that dedicated sample.
+    if len(raw_df) >= 50:
+        raw_member, raw_holdout = train_test_split(
+            raw_df, test_size=0.3, random_state=job.random_seed
+        )
+        prep_member, prep_holdout = apply_preprocessing_train_test(raw_member, raw_holdout, prep_config)
+        priv_member = prep_member.drop(columns=id_cols, errors="ignore")
+        priv_holdout = prep_holdout.drop(columns=id_cols, errors="ignore")
+
+        priv_meta = build_sdv_metadata(
+            priv_member,
+            table_name=table_name,
+            column_overrides={k: v for k, v in overrides.items() if k in priv_member.columns and v != "id"},
+        )
+        set_reproducible_seed(job.random_seed)
+        priv_synth = build_synthesizer_factory(job)(priv_meta)
+        priv_synth.fit({table_name: priv_member})
+        priv_sampled = priv_synth.sample(num_rows=len(priv_member))
+        priv_synth_df = priv_sampled[table_name] if isinstance(priv_sampled, dict) else priv_sampled
+        if is_student_case:
+            priv_synth_df = apply_student_post_processing(priv_synth_df)
+
+        privacy = svc_pkg.evaluate_privacy_risk(
+            priv_member,
+            priv_synth_df,
+            priv_meta.to_dict(),
+            table_name=table_name,
+            holdout_data=priv_holdout,
+            random_seed=job.random_seed,
+            reference_population_label="dedicated_member_split_70pct",
+        )
+    else:
+        privacy = svc_pkg.evaluate_privacy_risk(
+            eval_real,
+            eval_synth,
+            eval_meta,
+            table_name=table_name,
+            holdout_data=None,
+            random_seed=job.random_seed,
+            reference_population_label="full_preprocessed_training_data",
+        )
+
+    ml_utility = {}
+    target_col = (job.model_config or {}).get("target_column") or (
+        "academic_status" if is_student_case and "academic_status" in eval_real.columns else None
+    )
+    reg_col = (job.model_config or {}).get("regression_target") or (
+        "final_score" if is_student_case and "final_score" in eval_real.columns else None
+    )
+    if target_col and target_col in raw_df.columns and len(raw_df) >= 30:
+        set_reproducible_seed(job.random_seed)
+        ml_raw = raw_df.dropna(subset=[target_col]).reset_index(drop=True)
+        if len(ml_raw) >= 30:
+            stratify_col = ml_raw[target_col] if ml_raw[target_col].value_counts().min() >= 2 else None
+            raw_ml_train, raw_ml_test = train_test_split(
+                ml_raw, test_size=0.2, random_state=job.random_seed, stratify=stratify_col
+            )
+            prep_ml_train, prep_ml_test = apply_preprocessing_train_test(raw_ml_train, raw_ml_test, prep_config)
+            r_train = prep_ml_train.drop(columns=id_cols, errors="ignore")
+            r_test = prep_ml_test.drop(columns=id_cols, errors="ignore")
+            ml_meta = build_sdv_metadata(
+                r_train,
+                table_name=table_name,
+                column_overrides={k: v for k, v in overrides.items() if k in r_train.columns and v != "id"},
+            )
+            holdout_synth = build_synthesizer_factory(job)(ml_meta)
+            holdout_synth.fit({table_name: r_train})
+            sampled = holdout_synth.sample(num_rows=len(r_train))
+            split_df = sampled[table_name] if isinstance(sampled, dict) else sampled
+            if is_student_case:
+                split_df = apply_student_post_processing(split_df)
+            feat_cols = [c for c in r_train.columns if c not in {target_col, reg_col, "grade", "exam_score"}]
+            ml_utility = {
+                "target_column": target_col,
+                "regression_target": reg_col,
+                "trtr": evaluate_ml_utility(
+                    r_train, r_test, target_column=target_col, regression_target=reg_col, features=feat_cols
+                ),
+                "tstr": evaluate_ml_utility(
+                    split_df, r_test, target_column=target_col, regression_target=reg_col, features=feat_cols
+                ),
+            }
+
+    suitability = eval_svc.build_suitability_assessment(fidelity, privacy, ml_utility)
+    return {
+        "fidelity": fidelity,
+        "privacy": privacy,
+        "ml_utility": ml_utility,
+        "suitability_assessment": suitability,
+    }
+
+
+def evaluate_existing_job(job: GenerationJob) -> GenerationJob:
+    """Compute and persist evaluation_json for an already-completed job from its saved synthetic CSV."""
+    if not job.output_file:
+        raise ValueError("Generation job has no saved output CSV to evaluate.")
+    synth_path = settings.PROJECT_ROOT / job.output_file
+    if not synth_path.exists():
+        raise FileNotFoundError(f"Saved synthetic CSV not found: {job.output_file}")
+
+    raw_df, _, prep_config, model_df, id_cols, overrides, table_name, is_student_case, metadata = (
+        _resolve_job_dataset_context(job)
+    )
+    synth_df = pd.read_csv(synth_path)
+    try:
+        job.evaluation_json = _compute_job_evaluation_payload(
+            job=job,
+            raw_df=raw_df,
+            model_df=model_df,
+            synth_df=synth_df,
+            metadata=metadata,
+            overrides=overrides,
+            id_cols=id_cols,
+            prep_config=job.preprocessing_decisions or (job.dataset.preprocessing_config if job.dataset else {}) or {},
+            table_name=table_name,
+            is_student_case=is_student_case,
+        )
+    except Exception as eval_exc:
+        job.evaluation_json = {"evaluation_error": str(eval_exc)}
+    job.save(update_fields=["evaluation_json"])
+    return job
+
+
 def execute_generation_job(job: GenerationJob) -> GenerationJob:
     """Run a synthetic data generation experiment with stage tracking, validation, and evaluation."""
 
@@ -91,45 +274,20 @@ def execute_generation_job(job: GenerationJob) -> GenerationJob:
     relative_output = f"outputs/jobs/{job.id}_{job.model_type}.csv"
 
     try:
+        raw_df, training_df, prep_decisions, model_df, id_cols, overrides, table_name, is_student_case, metadata = (
+            _resolve_job_dataset_context(job)
+        )
         if job.dataset is not None:
-            source_path = settings.PROJECT_ROOT / job.dataset.file_path
-            raw_df = pd.read_csv(source_path)
             prep_config = job.dataset.preprocessing_config or {}
-            training_df, prep_decisions = apply_preprocessing(raw_df, prep_config)
-            is_student_case = (
-                job.dataset.category == InstitutionalDataset.Category.STUDENT_ACADEMIC
-                and {"coursework_score", "exam_score", "final_score", "grade", "academic_status"}.issubset(
-                    training_df.columns
-                )
-            )
-            id_cols = [
-                col for col, sdtype in job.dataset.column_overrides.items()
-                if sdtype == "id" and col in training_df.columns
-            ] or [c for c in job.dataset.profile_json.get("identifier_candidates", []) if c in training_df.columns]
-            table_name = "records"
             job.dataset_fingerprint = job.dataset.file_sha256
             job.metadata_version = job.dataset.metadata_version
             job.preprocessing_decisions = prep_decisions
-            model_df = training_df.drop(columns=id_cols, errors="ignore")
-            overrides = {
-                k: v for k, v in job.dataset.column_overrides.items()
-                if k in model_df.columns and v != "id"
-            }
-            metadata = build_sdv_metadata(model_df, table_name=table_name, column_overrides=overrides)
         else:
             default_path = settings.PROJECT_ROOT / "data" / "processed" / "student_training_data.csv"
-            raw_df = pd.read_csv(default_path)
-            prep_config = {"missing_strategy": "keep", "excluded_columns": ["student_id"]}
-            training_df = raw_df.copy()
-            is_student_case = True
-            id_cols = ["student_id"]
-            table_name = "student_records"
+            prep_config = prep_decisions
             job.dataset_fingerprint = compute_file_sha256(default_path)
             job.metadata_version = 1
             job.preprocessing_decisions = prep_config
-            model_df = training_df.copy()
-            overrides = {"year_of_study": "ordinal"}
-            metadata = None
 
         job.training_row_count = len(training_df)
 
@@ -178,106 +336,18 @@ def execute_generation_job(job: GenerationJob) -> GenerationJob:
         job.save(update_fields=["status", "output_file", "validation_passed", "validation_errors", "summary_stats"])
 
         try:
-            # Resolve via datasets.services if patched in tests, otherwise evaluation_service
-            import datasets.services as svc_pkg
-
-            eval_real = model_df
-            eval_synth = df.drop(columns=id_cols, errors="ignore")
-            eval_meta = (metadata or build_sdv_metadata(eval_real, table_name=table_name)).to_dict()
-
-            fidelity = svc_pkg.evaluate_statistical_fidelity(eval_real, eval_synth, eval_meta, table_name=table_name)
-
-            # Leak-free privacy evaluation: split raw data FIRST into member train and non-member holdout,
-            # fit preprocessing/metadata/synthesizer strictly on member records, and evaluate on that dedicated sample.
-            if len(raw_df) >= 50:
-                raw_member, raw_holdout = train_test_split(
-                    raw_df, test_size=0.3, random_state=job.random_seed
-                )
-                prep_member, prep_holdout = apply_preprocessing_train_test(raw_member, raw_holdout, prep_config)
-                priv_member = prep_member.drop(columns=id_cols, errors="ignore")
-                priv_holdout = prep_holdout.drop(columns=id_cols, errors="ignore")
-
-                priv_meta = build_sdv_metadata(
-                    priv_member,
-                    table_name=table_name,
-                    column_overrides={k: v for k, v in overrides.items() if k in priv_member.columns and v != "id"},
-                )
-                set_reproducible_seed(job.random_seed)
-                priv_synth = build_synthesizer_factory(job)(priv_meta)
-                priv_synth.fit({table_name: priv_member})
-                priv_sampled = priv_synth.sample(num_rows=len(priv_member))
-                priv_synth_df = priv_sampled[table_name] if isinstance(priv_sampled, dict) else priv_sampled
-                if is_student_case:
-                    priv_synth_df = apply_student_post_processing(priv_synth_df)
-
-                privacy = svc_pkg.evaluate_privacy_risk(
-                    priv_member,
-                    priv_synth_df,
-                    priv_meta.to_dict(),
-                    table_name=table_name,
-                    holdout_data=priv_holdout,
-                    random_seed=job.random_seed,
-                    reference_population_label="dedicated_member_split_70pct",
-                )
-            else:
-                privacy = svc_pkg.evaluate_privacy_risk(
-                    eval_real,
-                    eval_synth,
-                    eval_meta,
-                    table_name=table_name,
-                    holdout_data=None,
-                    random_seed=job.random_seed,
-                    reference_population_label="full_preprocessed_training_data",
-                )
-
-            ml_utility = {}
-            target_col = (job.model_config or {}).get("target_column") or (
-                "academic_status" if is_student_case and "academic_status" in eval_real.columns else None
+            job.evaluation_json = _compute_job_evaluation_payload(
+                job=job,
+                raw_df=raw_df,
+                model_df=model_df,
+                synth_df=df,
+                metadata=metadata,
+                overrides=overrides,
+                id_cols=id_cols,
+                prep_config=prep_config,
+                table_name=table_name,
+                is_student_case=is_student_case,
             )
-            reg_col = (job.model_config or {}).get("regression_target") or (
-                "final_score" if is_student_case and "final_score" in eval_real.columns else None
-            )
-            if target_col and target_col in raw_df.columns and len(raw_df) >= 30:
-                set_reproducible_seed(job.random_seed)
-                ml_raw = raw_df.dropna(subset=[target_col]).reset_index(drop=True)
-                if len(ml_raw) >= 30:
-                    stratify_col = ml_raw[target_col] if ml_raw[target_col].value_counts().min() >= 2 else None
-                    raw_ml_train, raw_ml_test = train_test_split(
-                        ml_raw, test_size=0.2, random_state=job.random_seed, stratify=stratify_col
-                    )
-                    prep_ml_train, prep_ml_test = apply_preprocessing_train_test(raw_ml_train, raw_ml_test, prep_config)
-                    r_train = prep_ml_train.drop(columns=id_cols, errors="ignore")
-                    r_test = prep_ml_test.drop(columns=id_cols, errors="ignore")
-                    ml_meta = build_sdv_metadata(
-                        r_train,
-                        table_name=table_name,
-                        column_overrides={k: v for k, v in overrides.items() if k in r_train.columns and v != "id"},
-                    )
-                    holdout_synth = build_synthesizer_factory(job)(ml_meta)
-                    holdout_synth.fit({table_name: r_train})
-                    sampled = holdout_synth.sample(num_rows=len(r_train))
-                    split_df = sampled[table_name] if isinstance(sampled, dict) else sampled
-                    if is_student_case:
-                        split_df = apply_student_post_processing(split_df)
-                    feat_cols = [c for c in r_train.columns if c not in {target_col, reg_col, "grade", "exam_score"}]
-                    ml_utility = {
-                        "target_column": target_col,
-                        "regression_target": reg_col,
-                        "trtr": evaluate_ml_utility(
-                            r_train, r_test, target_column=target_col, regression_target=reg_col, features=feat_cols
-                        ),
-                        "tstr": evaluate_ml_utility(
-                            split_df, r_test, target_column=target_col, regression_target=reg_col, features=feat_cols
-                        ),
-                    }
-
-            suitability = eval_svc.build_suitability_assessment(fidelity, privacy, ml_utility)
-            job.evaluation_json = {
-                "fidelity": fidelity,
-                "privacy": privacy,
-                "ml_utility": ml_utility,
-                "suitability_assessment": suitability,
-            }
         except Exception as eval_exc:
             job.evaluation_json = {"evaluation_error": str(eval_exc)}
 
