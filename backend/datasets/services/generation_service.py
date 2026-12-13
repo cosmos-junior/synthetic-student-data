@@ -16,11 +16,13 @@ from sdv.single_table import (
 from sklearn.model_selection import train_test_split
 
 from src.synthetic_data.evaluate_models import evaluate_ml_utility
+from src.synthetic_data.fidelity_evaluation import FIDELITY_EVAL_VERSION
 from src.synthetic_data.generation_utils import (
     apply_student_post_processing,
     run_synthesizer_pipeline,
     set_reproducible_seed,
 )
+from src.synthetic_data.privacy_evaluation import PRIVACY_EVAL_VERSION
 from src.synthetic_data.profiling import build_sdv_metadata, compute_file_sha256
 from src.synthetic_data.validation import validate_student_data
 
@@ -65,8 +67,12 @@ def _check_cancelled(job: GenerationJob) -> bool:
     return job.status == GenerationJob.Status.CANCELLED
 
 
-def _resolve_job_dataset_context(job: GenerationJob) -> tuple[pd.DataFrame, pd.DataFrame, dict, pd.DataFrame, list[str], dict, str, bool, object]:
-    """Load and preprocess raw/modeling inputs and metadata for a GenerationJob."""
+def _resolve_job_dataset_context(job: GenerationJob) -> tuple:
+    """Load and preprocess raw/modeling inputs and metadata for a GenerationJob.
+
+    Returns: (raw_df, training_df, prep_decisions, model_df, id_cols, overrides,
+              table_name, is_student_case, metadata, quasi_id_cols, sensitive_cols)
+    """
     if job.dataset is not None:
         source_path = settings.PROJECT_ROOT / job.dataset.file_path
         raw_df = pd.read_csv(source_path)
@@ -89,8 +95,12 @@ def _resolve_job_dataset_context(job: GenerationJob) -> tuple[pd.DataFrame, pd.D
             if k in model_df.columns and v != "id"
         }
         metadata = build_sdv_metadata(model_df, table_name=table_name, column_overrides=overrides)
-        return raw_df, training_df, prep_decisions, model_df, id_cols, overrides, table_name, is_student_case, metadata
+        # Dataset-specific privacy configuration
+        quasi_id_cols = list(job.dataset.quasi_identifier_columns or [])
+        sensitive_cols = list(job.dataset.sensitive_attribute_columns or [])
+        return raw_df, training_df, prep_decisions, model_df, id_cols, overrides, table_name, is_student_case, metadata, quasi_id_cols, sensitive_cols
 
+    # Built-in student dataset
     default_path = settings.PROJECT_ROOT / "data" / "processed" / "student_training_data.csv"
     raw_df = pd.read_csv(default_path)
     prep_config = {"missing_strategy": "keep", "excluded_columns": ["student_id"]}
@@ -100,7 +110,10 @@ def _resolve_job_dataset_context(job: GenerationJob) -> tuple[pd.DataFrame, pd.D
     table_name = "student_records"
     model_df = training_df.copy()
     overrides = {"year_of_study": "ordinal"}
-    return raw_df, training_df, prep_config, model_df, id_cols, overrides, table_name, is_student_case, None
+    # Student-specific privacy columns for the built-in dataset only
+    quasi_id_cols = ["age", "gender", "programme", "year_of_study"]
+    sensitive_cols = ["grade", "academic_status"]
+    return raw_df, training_df, prep_config, model_df, id_cols, overrides, table_name, is_student_case, None, quasi_id_cols, sensitive_cols
 
 
 def _compute_job_evaluation_payload(
@@ -114,6 +127,8 @@ def _compute_job_evaluation_payload(
     prep_config: dict,
     table_name: str,
     is_student_case: bool,
+    quasi_id_cols: list[str] | None = None,
+    sensitive_cols: list[str] | None = None,
 ) -> dict:
     """Run fidelity, leak-free privacy, and optional in-job ML utility evaluation."""
     import datasets.services as svc_pkg
@@ -155,6 +170,8 @@ def _compute_job_evaluation_payload(
             holdout_data=priv_holdout,
             random_seed=job.random_seed,
             reference_population_label="dedicated_member_split_70pct",
+            known_columns=quasi_id_cols or [],
+            sensitive_columns=sensitive_cols or [],
         )
     else:
         privacy = svc_pkg.evaluate_privacy_risk(
@@ -165,6 +182,8 @@ def _compute_job_evaluation_payload(
             holdout_data=None,
             random_seed=job.random_seed,
             reference_population_label="full_preprocessed_training_data",
+            known_columns=quasi_id_cols or [],
+            sensitive_columns=sensitive_cols or [],
         )
 
     ml_utility = {}
@@ -225,7 +244,7 @@ def evaluate_existing_job(job: GenerationJob) -> GenerationJob:
     if not synth_path.exists():
         raise FileNotFoundError(f"Saved synthetic CSV not found: {job.output_file}")
 
-    raw_df, _, prep_config, model_df, id_cols, overrides, table_name, is_student_case, metadata = (
+    raw_df, _, prep_config, model_df, id_cols, overrides, table_name, is_student_case, metadata, quasi_id_cols, sensitive_cols = (
         _resolve_job_dataset_context(job)
     )
     synth_df = pd.read_csv(synth_path)
@@ -241,10 +260,14 @@ def evaluate_existing_job(job: GenerationJob) -> GenerationJob:
             prep_config=job.preprocessing_decisions or (job.dataset.preprocessing_config if job.dataset else {}) or {},
             table_name=table_name,
             is_student_case=is_student_case,
+            quasi_id_cols=quasi_id_cols,
+            sensitive_cols=sensitive_cols,
         )
+        job.fidelity_eval_version = FIDELITY_EVAL_VERSION
+        job.privacy_eval_version = PRIVACY_EVAL_VERSION
     except Exception as eval_exc:
         job.evaluation_json = {"evaluation_error": str(eval_exc)}
-    job.save(update_fields=["evaluation_json"])
+    job.save(update_fields=["evaluation_json", "fidelity_eval_version", "privacy_eval_version"])
     return job
 
 
@@ -274,7 +297,7 @@ def execute_generation_job(job: GenerationJob) -> GenerationJob:
     relative_output = f"outputs/jobs/{job.id}_{job.model_type}.csv"
 
     try:
-        raw_df, training_df, prep_decisions, model_df, id_cols, overrides, table_name, is_student_case, metadata = (
+        raw_df, training_df, prep_decisions, model_df, id_cols, overrides, table_name, is_student_case, metadata, quasi_id_cols, sensitive_cols = (
             _resolve_job_dataset_context(job)
         )
         if job.dataset is not None:
@@ -347,7 +370,11 @@ def execute_generation_job(job: GenerationJob) -> GenerationJob:
                 prep_config=prep_config,
                 table_name=table_name,
                 is_student_case=is_student_case,
+                quasi_id_cols=quasi_id_cols,
+                sensitive_cols=sensitive_cols,
             )
+            job.fidelity_eval_version = FIDELITY_EVAL_VERSION
+            job.privacy_eval_version = PRIVACY_EVAL_VERSION
         except Exception as eval_exc:
             job.evaluation_json = {"evaluation_error": str(eval_exc)}
 

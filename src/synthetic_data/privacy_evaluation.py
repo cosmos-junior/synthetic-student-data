@@ -1,7 +1,12 @@
 """Empirical privacy risk evaluation module.
 
-Note: All metrics in this module are empirical privacy-risk indicators,
+IMPORTANT: All metrics in this module are empirical privacy-risk indicators,
 NOT formal Differential Privacy (epsilon, delta) guarantees.
+
+Student-specific column defaults (age, gender, programme, etc.) have been removed.
+Privacy evaluation is now dataset-aware: quasi-identifiers and sensitive columns
+must be passed explicitly.  When they are not provided, disclosure protection is
+skipped and the result clearly states why.
 """
 
 from typing import Any
@@ -22,9 +27,8 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from src.synthetic_data.profiling import prepare_sdmetrics_inputs
 
-
-QUASI_IDENTIFIERS = ["age", "gender", "programme", "year_of_study"]
-SENSITIVE_COLUMNS = ["grade", "academic_status"]
+# Privacy evaluation method version
+PRIVACY_EVAL_VERSION = "2.0"
 
 MIN_MIA_PER_CLASS = 15
 CALIBRATION_FRACTION = 0.4
@@ -54,13 +58,14 @@ def compute_nn_distances_with_dim(
     reference_df: pd.DataFrame,
     query_df: pd.DataFrame,
 ) -> tuple[np.ndarray, int]:
-    """Compute standardized Euclidean 1-NN distances from query_df to reference_df.
+    """Compute standardised Euclidean 1-NN distances from query_df to reference_df.
 
-    Scaling and encoding are fitted strictly on reference_df so query records never
-    influence preprocessing parameters.
+    Scaling and encoding are fitted strictly on reference_df so query records
+    never influence preprocessing parameters.
     """
     ref_clean = reference_df.copy()
     qry_clean = query_df.copy()
+
     for c in list(ref_clean.columns):
         if pd.api.types.is_datetime64_any_dtype(ref_clean[c]):
             ref_dt = ref_clean[c].dt.tz_localize(None) if getattr(ref_clean[c].dt, "tz", None) else ref_clean[c]
@@ -97,10 +102,10 @@ def calibrate_mia_threshold(
     d_cal_member: np.ndarray,
     d_cal_non_member: np.ndarray,
 ) -> float:
-    """Select an attack distance threshold strictly from calibration distances.
+    """Select attack distance threshold strictly from calibration distances.
 
-    Maximizes calibration TPR - FPR (equivalently balanced accuracy on calibration split)
-    across candidate quantile thresholds, breaking ties toward the calibration median.
+    Maximises calibration TPR - FPR across candidate quantile thresholds,
+    breaking ties toward the calibration median.
     """
     combined = np.concatenate([d_cal_member, d_cal_non_member])
     candidates = np.unique(np.quantile(combined, np.linspace(0.1, 0.9, 17)))
@@ -127,9 +132,13 @@ def evaluate_membership_inference(
 ) -> dict[str, Any]:
     """Run a balanced, split-calibrated empirical Membership Inference Attack (MIA).
 
-    Splits balanced member and non-member records into disjoint calibration and test sets.
-    The distance threshold is selected solely on the calibration set; ROC-AUC, precision,
-    recall, TPR, FPR, and attack advantage are reported on the independent test set.
+    Splits balanced member and non-member records into disjoint calibration and
+    test sets.  The distance threshold is selected solely on the calibration set;
+    ROC-AUC, precision, recall, TPR, FPR, and attack advantage are reported on
+    the independent test set.
+
+    Returns an explicit insufficient_sample status (with explanation) when there
+    are not enough records to conduct a defensible attack.
     """
     common_cols = [
         c for c in member_df.columns if c in non_member_df.columns and c in synthetic_df.columns
@@ -193,7 +202,8 @@ def evaluate_membership_inference(
         "mia_status": "completed",
         "mia_note": (
             f"Balanced split-calibrated empirical MIA ({n_cal} per class calibration, "
-            f"{n_test} per class independent test). Advantage = |TPR - FPR|."
+            f"{n_test} per class independent test). Advantage = |TPR - FPR|. "
+            "Baseline for random guessing: ROC-AUC=0.50, Advantage=0.00."
         ),
         "mia_roc_auc": round(roc_auc, 4),
         "mia_precision": round(precision, 4),
@@ -235,8 +245,22 @@ def evaluate_privacy_risk(
     random_seed: int = 42,
     reference_population_label: str = "member_training_split",
 ) -> dict[str, Any]:
-    """Compute SDMetrics privacy indicators, nearest-neighbor DCR, duplicate rates, and empirical MIA."""
+    """Compute SDMetrics privacy indicators, nearest-neighbour DCR, duplicate rates,
+    and empirical MIA.
 
+    IMPORTANT CHANGE from v1: student-specific column defaults have been removed.
+    `known_columns` (quasi-identifiers) and `sensitive_columns` must be passed
+    explicitly.  When they are absent, DisclosureProtection is skipped and the
+    result clearly states why — it does NOT fall back to student-specific names.
+
+    Parameters
+    ----------
+    known_columns:
+        Quasi-identifier columns for DisclosureProtection.  Must be present in
+        real_data.  Pass an empty list to explicitly skip disclosure evaluation.
+    sensitive_columns:
+        Sensitive attribute columns for DisclosureProtection.
+    """
     real_prep, synth_prep, prep_meta, holdout_prep = prepare_sdmetrics_inputs(
         real_data,
         synthetic_data,
@@ -258,10 +282,13 @@ def evaluate_privacy_risk(
         table_name=table_name,
     )
 
-    known_cols = [c for c in (known_columns or QUASI_IDENTIFIERS) if c in real_prep.columns]
-    sens_cols = [c for c in (sensitive_columns or SENSITIVE_COLUMNS) if c in real_prep.columns]
+    # Disclosure protection — only when both quasi-identifiers and sensitive columns
+    # are explicitly provided and present in the data.
+    known_cols = [c for c in (known_columns or []) if c in real_prep.columns]
+    sens_cols = [c for c in (sensitive_columns or []) if c in real_prep.columns]
+
     if known_cols and sens_cols:
-        disclosure_score = float(
+        disclosure_score: float | None = float(
             DisclosureProtection.compute(
                 real_data=real_prep,
                 synthetic_data=synth_prep,
@@ -269,9 +296,31 @@ def evaluate_privacy_risk(
                 sensitive_column_names=sens_cols,
             )
         )
+        disclosure_applicable = True
+        disclosure_note = (
+            f"Evaluated using quasi-identifiers={known_cols} and "
+            f"sensitive_columns={sens_cols}."
+        )
     else:
         disclosure_score = None
+        disclosure_applicable = False
+        if known_columns is None and sensitive_columns is None:
+            disclosure_note = (
+                "Disclosure protection not evaluated: no quasi-identifiers or sensitive "
+                "columns were configured for this dataset. Configure them in Dataset Explorer."
+            )
+        elif not known_cols:
+            disclosure_note = (
+                "Disclosure protection not evaluated: configured quasi-identifier columns "
+                f"{known_columns} are not present in the preprocessed dataset."
+            )
+        else:
+            disclosure_note = (
+                "Disclosure protection not evaluated: configured sensitive columns "
+                f"{sensitive_columns} are not present in the preprocessed dataset."
+            )
 
+    # Nearest-neighbour DCR
     common_cols = [c for c in real_prep.columns if c in synth_prep.columns]
     nn_distances, n_encoded_features = compute_nn_distances_with_dim(
         real_prep[common_cols], synth_prep[common_cols]
@@ -279,6 +328,7 @@ def evaluate_privacy_risk(
     exact_dup_rate = float(np.mean(nn_distances <= 1e-6))
     near_dup_rate = float(np.mean(nn_distances <= near_duplicate_threshold))
 
+    # Membership inference
     if holdout_prep is not None:
         mia_results = evaluate_membership_inference(
             real_prep, holdout_prep, synth_prep, random_seed=random_seed
@@ -303,13 +353,18 @@ def evaluate_privacy_risk(
     risk_band = classify_privacy_risk(dcr_val, exact_dup_rate, near_dup_rate)
 
     return {
+        "eval_version": PRIVACY_EVAL_VERSION,
         "new_row_synthesis": round(float(new_row_score), 4),
         "dcr_baseline_protection": dcr_val,
         "disclosure_protection": round(disclosure_score, 4) if disclosure_score is not None else None,
+        "disclosure_applicable": disclosure_applicable,
+        "disclosure_note": disclosure_note,
         "dcr_mean": round(float(np.mean(nn_distances)), 4),
         "dcr_median": round(float(np.median(nn_distances)), 4),
         "dcr_min": round(float(np.min(nn_distances)), 4),
         "dcr_p05": round(float(np.percentile(nn_distances, 5)), 4),
+        "dcr_p25": round(float(np.percentile(nn_distances, 25)), 4),
+        "dcr_p75": round(float(np.percentile(nn_distances, 75)), 4),
         "n_encoded_features": n_encoded_features,
         "exact_duplicate_rate": round(exact_dup_rate, 4),
         "near_duplicate_rate": round(near_dup_rate, 4),
@@ -317,15 +372,23 @@ def evaluate_privacy_risk(
         "membership_inference_risk": mia_results["mia_attack_advantage"],
         **mia_results,
         "privacy_risk_label": risk_band,
+        "quasi_identifiers_used": known_cols,
+        "sensitive_columns_used": sens_cols,
         "reference_populations": {
             "dcr_and_new_row_synthesis": reference_population_label,
-            "disclosure_protection": reference_population_label if disclosure_score is not None else "unavailable",
+            "disclosure_protection": reference_population_label if disclosure_applicable else "unavailable",
             "mia": "disjoint_member_vs_holdout" if mia_results["mia_status"] == "completed" else "unavailable",
         },
         "threshold_documentation": (
-            "Elevated proximity: exact_duplicate_rate > 1% OR near_duplicate_rate (DCR <= 0.05) > 5% "
-            "OR DCRBaselineProtection < 0.15. Moderate: DCRBaselineProtection < 0.35 or near_duplicate_rate > 1%. "
-            "Standardized Euclidean distance scales with encoded feature dimensionality (n_encoded_features)."
+            "Elevated proximity: exact_duplicate_rate > 1% OR near_duplicate_rate "
+            f"(DCR <= {near_duplicate_threshold}) > 5% OR DCRBaselineProtection < 0.15. "
+            "Moderate: DCRBaselineProtection < 0.35 or near_duplicate_rate > 1%. "
+            "Standardised Euclidean distance scales with encoded feature dimensionality "
+            "(n_encoded_features)."
         ),
         "is_formal_differential_privacy": False,
+        "formal_dp_note": (
+            "This evaluation uses empirical proximity metrics only. "
+            "No formal Differential Privacy mechanism (epsilon, delta) has been applied."
+        ),
     }

@@ -155,6 +155,8 @@ class InstitutionalDatasetSerializer(serializers.ModelSerializer):
             "metadata_version",
             "metadata_confirmed",
             "validation_warnings",
+            "quasi_identifier_columns",
+            "sensitive_attribute_columns",
             "owner_username",
             "created_at",
             "updated_at",
@@ -165,6 +167,12 @@ class InstitutionalDatasetSerializer(serializers.ModelSerializer):
 class MetadataConfirmSerializer(serializers.Serializer):
     column_overrides = serializers.DictField(child=serializers.CharField())
     preprocessing_config = serializers.DictField(required=False, default=dict)
+    quasi_identifier_columns = serializers.ListField(
+        child=serializers.CharField(), required=False, default=list
+    )
+    sensitive_attribute_columns = serializers.ListField(
+        child=serializers.CharField(), required=False, default=list
+    )
 
 
 class GenerationJobCreateSerializer(serializers.ModelSerializer):
@@ -262,6 +270,8 @@ class GenerationJobSerializer(serializers.ModelSerializer):
             "evaluation_json",
             "error_message",
             "duration_seconds",
+            "fidelity_eval_version",
+            "privacy_eval_version",
             "created_by_username",
             "created_at",
             "started_at",

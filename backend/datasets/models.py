@@ -62,6 +62,12 @@ class InstitutionalDataset(models.Model):
     metadata_version = models.PositiveIntegerField(default=1)
     metadata_confirmed = models.BooleanField(default=False)
     validation_warnings = models.JSONField(default=list, blank=True)
+    # Privacy configuration — set by user in Dataset Explorer before running evaluations.
+    # quasi_identifier_columns: columns that could re-identify individuals in combination.
+    # sensitive_columns: columns whose disclosure would constitute a privacy breach.
+    # These are dataset-specific and must NOT default to student-specific column names.
+    quasi_identifier_columns = models.JSONField(default=list, blank=True)
+    sensitive_attribute_columns = models.JSONField(default=list, blank=True)
     owner = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
@@ -135,6 +141,10 @@ class GenerationJob(models.Model):
     evaluation_json = models.JSONField(default=dict, blank=True)
     error_message = models.TextField(blank=True)
     duration_seconds = models.FloatField(null=True, blank=True)
+    # Evaluation method versioning — allows distinguishing results computed by
+    # different evaluation implementations stored in evaluation_json.
+    fidelity_eval_version = models.CharField(max_length=16, blank=True)
+    privacy_eval_version = models.CharField(max_length=16, blank=True)
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,

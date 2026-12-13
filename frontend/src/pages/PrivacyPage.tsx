@@ -166,8 +166,11 @@ export function PrivacyPage({ token }: { token: string }) {
                       </td>
                       <td className="px-4 py-3">{formatMetric(p.new_row_synthesis)}</td>
                       <td className="px-4 py-3">{formatMetric(p.dcr_baseline_protection)}</td>
-                      <td className="px-4 py-3">{formatMetric(p.disclosure_protection)}</td>
                       <td className="px-4 py-3">
+                        {p.disclosure_applicable === false
+                          ? <span title={String(p.disclosure_note ?? "")} className="text-slate-400 cursor-help">N/A ℹ️</span>
+                          : formatMetric(p.disclosure_protection)}
+                      </td>
                         {formatMetric(p.dcr_mean, 3)} / {formatMetric(p.dcr_min, 3)}{" "}
                         {p.n_encoded_features ? `(${p.n_encoded_features}D)` : ""}
                       </td>

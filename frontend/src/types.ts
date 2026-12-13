@@ -76,6 +76,8 @@ export interface InstitutionalDataset {
   metadata_version?: number;
   metadata_confirmed: boolean;
   validation_warnings: string[];
+  quasi_identifier_columns: string[];
+  sensitive_attribute_columns: string[];
   owner_username: string;
   created_at: string;
   updated_at: string;
@@ -155,6 +157,8 @@ export interface GenerationJob {
   };
   error_message: string;
   duration_seconds: number | null;
+  fidelity_eval_version: string;
+  privacy_eval_version: string;
   created_by_username: string | null;
   created_at: string;
   started_at: string | null;

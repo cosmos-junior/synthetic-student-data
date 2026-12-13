@@ -6,6 +6,8 @@ from src.synthetic_data.evaluate_models import (
     evaluate_privacy_risk,
     evaluate_statistical_fidelity,
 )
+from src.synthetic_data.privacy_evaluation import PRIVACY_EVAL_VERSION
+from src.synthetic_data.fidelity_evaluation import FIDELITY_EVAL_VERSION
 from ..models import EvaluationResult
 
 

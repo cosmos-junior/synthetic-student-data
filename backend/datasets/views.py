@@ -269,6 +269,8 @@ class InstitutionalDatasetViewSet(viewsets.ModelViewSet):
 
         overrides = serializer.validated_data["column_overrides"]
         preprocessing_config = serializer.validated_data.get("preprocessing_config", {})
+        quasi_id_cols = serializer.validated_data.get("quasi_identifier_columns", [])
+        sensitive_cols = serializer.validated_data.get("sensitive_attribute_columns", [])
 
         file_path = settings.PROJECT_ROOT / dataset.file_path
         df = pd.read_csv(file_path)
@@ -302,6 +304,8 @@ class InstitutionalDatasetViewSet(viewsets.ModelViewSet):
         )
         dataset.column_overrides = overrides
         dataset.preprocessing_config = preprocessing_config
+        dataset.quasi_identifier_columns = quasi_id_cols
+        dataset.sensitive_attribute_columns = sensitive_cols
         dataset.metadata_json = metadata.to_dict()
         dataset.metadata_version = dataset.metadata_version + 1
         dataset.metadata_confirmed = True
@@ -310,6 +314,8 @@ class InstitutionalDatasetViewSet(viewsets.ModelViewSet):
             update_fields=[
                 "column_overrides",
                 "preprocessing_config",
+                "quasi_identifier_columns",
+                "sensitive_attribute_columns",
                 "metadata_json",
                 "metadata_version",
                 "metadata_confirmed",

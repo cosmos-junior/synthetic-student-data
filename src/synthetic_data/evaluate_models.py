@@ -60,8 +60,6 @@ from src.synthetic_data.generation_utils import (
     set_reproducible_seed,
 )
 from src.synthetic_data.privacy_evaluation import (
-    QUASI_IDENTIFIERS,
-    SENSITIVE_COLUMNS,
     classify_privacy_risk,
     evaluate_membership_inference,
     evaluate_privacy_risk,
@@ -78,8 +76,11 @@ ML_NUMERIC_FEATURES = ["age", "year_of_study", "attendance_percentage", "coursew
 ML_CATEGORICAL_FEATURES = ["gender", "programme"]
 ML_FEATURES = ML_NUMERIC_FEATURES + ML_CATEGORICAL_FEATURES
 
-QUASI_IDENTIFIERS = ["age", "gender", "programme", "year_of_study"]
-SENSITIVE_COLUMNS = ["grade", "academic_status"]
+# Student-specific quasi-identifiers and sensitive columns used ONLY for the
+# built-in student academic dataset in evaluate_all_models().
+# Generic datasets must pass their own column lists to evaluate_privacy_risk().
+_STUDENT_QUASI_IDENTIFIERS = ["age", "gender", "programme", "year_of_study"]
+_STUDENT_SENSITIVE_COLUMNS = ["grade", "academic_status"]
 
 
 def _build_preprocessor(
@@ -413,6 +414,8 @@ def evaluate_all_models(seeds: tuple[int, ...] = (42, 7)) -> pd.DataFrame:
             synth_split_ref if synth_split_ref is not None else synth_df,
             metadata_dict,
             holdout_data=holdout_ref,
+            known_columns=_STUDENT_QUASI_IDENTIFIERS,
+            sensitive_columns=_STUDENT_SENSITIVE_COLUMNS,
         )
         tstr_mean = pd.DataFrame(tstr_runs).mean().round(4).to_dict()
         tstr_std = pd.DataFrame(tstr_runs).std().fillna(0).round(4).to_dict()

@@ -68,6 +68,7 @@ export function ExperimentsPage({ token }: { token: string }) {
                 <th className="px-3 py-3">Status</th>
                 <th className="px-3 py-3">Duration</th>
                 <th className="px-3 py-3">Quality</th>
+                <th className="px-3 py-3">Eval Versions</th>
                 <th className="px-3 py-3">Actions</th>
               </tr>
             </thead>
@@ -106,6 +107,10 @@ export function ExperimentsPage({ token }: { token: string }) {
                     <td className="px-3 py-2.5">{job.status}</td>
                     <td className="px-3 py-2.5">{job.duration_seconds ? `${job.duration_seconds}s` : "—"}</td>
                     <td className="px-3 py-2.5">{job.evaluation_json?.fidelity?.quality_overall ?? "—"}</td>
+                    <td className="px-3 py-2.5 text-slate-500">
+                      {job.fidelity_eval_version ? `F:${job.fidelity_eval_version}` : "—"}
+                      {job.privacy_eval_version ? ` P:${job.privacy_eval_version}` : ""}
+                    </td>
                     <td className="px-3 py-2.5">
                       <div className="flex items-center gap-1.5">
                         <button
@@ -154,9 +159,13 @@ export function ExperimentsPage({ token }: { token: string }) {
               <div key={j.id} className="border border-slate-200 rounded-lg p-4 space-y-1.5">
                 <div className="font-bold text-sm">{j.model_type_display}</div>
                 <div className="text-slate-500">ID: {j.id.slice(0, 8)}… · SDV {j.sdv_version || "N/A"}</div>
+                <div>Dataset: {j.dataset_name} · v{j.metadata_version}</div>
+                <div>Rows: {j.training_row_count} → {j.num_rows} · Seed: {j.random_seed}</div>
                 <div>Quality: {j.evaluation_json?.fidelity?.quality_overall ?? "—"}</div>
                 <div>DCR Protection: {String(j.evaluation_json?.privacy?.dcr_baseline_protection ?? "—")}</div>
                 <div>Privacy Label: {String(j.evaluation_json?.privacy?.privacy_risk_label ?? "—")}</div>
+                <div>Formal DP: {j.evaluation_json?.privacy?.is_formal_differential_privacy === false ? "No (empirical only)" : "—"}</div>
+                <div className="text-slate-400">Fidelity eval: {j.fidelity_eval_version || "N/A"} · Privacy eval: {j.privacy_eval_version || "N/A"}</div>
               </div>
             ))}
           </div>
