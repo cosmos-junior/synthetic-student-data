@@ -128,13 +128,17 @@ export function EvaluationPage({ token }: { token: string }) {
           column_pair_trends: toNumericOrNull(e.column_pair_trends ?? f.column_pair_trends),
           data_validity: toNumericOrNull(e.data_validity ?? f.data_validity),
           wasserstein_mean: toNumericOrNull(e.wasserstein_mean ?? f.wasserstein_mean),
+          wasserstein_applicable: (f.wasserstein_applicable ?? true) as boolean,
           correlation_mae: toNumericOrNull(e.correlation_mae ?? f.correlation_mae),
+          correlation_applicable: (f.correlation_details?.applicable ?? (e.correlation_mae !== null)) as boolean,
           rare_category_preservation: toNumericOrNull(
             e.rare_category_preservation ?? f.rare_category_preservation
           ),
+          rare_category_applicable: (f.rare_category_applicable ?? true) as boolean,
           missing_value_similarity: toNumericOrNull(
-            e.missing_value_similarity ?? f.missing_value_similarity
+            e.missing_value_similarity ?? (f.missing_value_details?.overall_similarity ?? f.missing_value_similarity)
           ),
+          fidelity_eval_version: String(f.eval_version ?? ""),
         };
       }),
     [evaluations]
@@ -292,18 +296,19 @@ export function EvaluationPage({ token }: { token: string }) {
                 <th className="px-4 py-3">Corr. MAE</th>
                 <th className="px-4 py-3">Rare Cat.</th>
                 <th className="px-4 py-3">Missing Sim.</th>
+                <th className="px-4 py-3">Eval Ver.</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {isLoading ? (
                 <tr>
-                  <td colSpan={10} className="px-4 py-6 text-slate-500">
+                  <td colSpan={11} className="px-4 py-6 text-slate-500">
                     Loading experiment evaluations...
                   </td>
                 </tr>
               ) : normalizedRows.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="px-4 py-6 text-slate-500">
+                  <td colSpan={11} className="px-4 py-6 text-slate-500">
                     No completed experiments found for this dataset selection. Run an experiment in Generate Synthetic.
                   </td>
                 </tr>
@@ -323,10 +328,23 @@ export function EvaluationPage({ token }: { token: string }) {
                     <td className="px-4 py-3">{formatMetric(row.column_shapes)}</td>
                     <td className="px-4 py-3">{formatMetric(row.column_pair_trends)}</td>
                     <td className="px-4 py-3">{formatMetric(row.data_validity)}</td>
-                    <td className="px-4 py-3">{formatMetric(row.wasserstein_mean)}</td>
-                    <td className="px-4 py-3">{formatMetric(row.correlation_mae)}</td>
-                    <td className="px-4 py-3">{formatMetric(row.rare_category_preservation)}</td>
+                    <td className="px-4 py-3">
+                      {row.wasserstein_applicable === false
+                        ? <span className="text-slate-400">N/A</span>
+                        : formatMetric(row.wasserstein_mean)}
+                    </td>
+                    <td className="px-4 py-3">
+                      {row.correlation_applicable === false
+                        ? <span className="text-slate-400">N/A</span>
+                        : formatMetric(row.correlation_mae)}
+                    </td>
+                    <td className="px-4 py-3">
+                      {row.rare_category_applicable === false
+                        ? <span className="text-slate-400">N/A</span>
+                        : formatMetric(row.rare_category_preservation)}
+                    </td>
                     <td className="px-4 py-3">{formatMetric(row.missing_value_similarity)}</td>
+                    <td className="px-4 py-3 text-slate-400 text-[10px]">{row.fidelity_eval_version || "—"}</td>
                   </tr>
                 ))
               )}

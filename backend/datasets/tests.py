@@ -815,3 +815,157 @@ class DatasetAPITests(APITestCase):
                 p.unlink()
         self.client.delete(reverse("institutional-dataset-detail", args=[ds_a_id]))
         self.client.delete(reverse("institutional-dataset-detail", args=[ds_b_id]))
+
+
+class SecurityAndOwnershipTests(APITestCase):
+    """Cross-user access, unsafe uploads, and privacy config enforcement tests."""
+
+    def setUp(self):
+        User = get_user_model()
+        self.user_a = User.objects.create_user(
+            username="user_a", email="a@example.com", password="pass-a-123"
+        )
+        self.user_b = User.objects.create_user(
+            username="user_b", email="b@example.com", password="pass-b-456"
+        )
+
+    def _upload_csv(self, user, name="test.csv"):
+        self.client.force_authenticate(user=user)
+        csv_bytes = b"x,y,z\n1,2,3\n4,5,6\n7,8,9\n10,11,12\n"
+        upload = SimpleUploadedFile(name, csv_bytes, content_type="text/csv")
+        resp = self.client.post(
+            reverse("institutional-dataset-list"),
+            {"file": upload, "name": name, "category": "institutional_generic",
+             "authorization_confirmed": "true"},
+            format="multipart",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        return resp.data["id"]
+
+    def test_user_b_cannot_read_user_a_dataset(self):
+        ds_id = self._upload_csv(self.user_a)
+        self.client.force_authenticate(user=self.user_b)
+        resp = self.client.get(reverse("institutional-dataset-detail", args=[ds_id]))
+        self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_user_b_cannot_delete_user_a_dataset(self):
+        ds_id = self._upload_csv(self.user_a)
+        self.client.force_authenticate(user=self.user_b)
+        resp = self.client.delete(reverse("institutional-dataset-detail", args=[ds_id]))
+        self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
+        # Dataset still exists
+        self.assertTrue(InstitutionalDataset.objects.filter(id=ds_id).exists())
+
+    def test_user_b_cannot_preview_user_a_dataset(self):
+        ds_id = self._upload_csv(self.user_a)
+        self.client.force_authenticate(user=self.user_b)
+        resp = self.client.get(reverse("institutional-dataset-preview", args=[ds_id]))
+        self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_user_b_cannot_confirm_metadata_on_user_a_dataset(self):
+        ds_id = self._upload_csv(self.user_a)
+        self.client.force_authenticate(user=self.user_b)
+        resp = self.client.post(
+            reverse("institutional-dataset-confirm-metadata", args=[ds_id]),
+            {"column_overrides": {"x": "numerical"}},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_user_b_cannot_access_user_a_generation_job(self):
+        self.client.force_authenticate(user=self.user_a)
+        job_resp = self.client.post(
+            reverse("generation-job-list"),
+            {"model_type": "gaussian_copula", "num_rows": 20, "random_seed": 1},
+            format="json",
+        )
+        self.assertEqual(job_resp.status_code, status.HTTP_201_CREATED)
+        job_id = job_resp.data["id"]
+
+        self.client.force_authenticate(user=self.user_b)
+        for url_name in ["generation-job-detail", "generation-job-preview", "generation-job-download"]:
+            resp = self.client.get(reverse(url_name, args=[job_id]))
+            self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND,
+                             msg=f"{url_name} should return 404 for user_b")
+
+        # user_b list returns empty
+        list_resp = self.client.get(reverse("generation-job-list"))
+        self.assertEqual(list_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(list_resp.data), 0)
+
+        # Cleanup
+        self.client.force_authenticate(user=self.user_a)
+        job_obj = GenerationJob.objects.get(id=job_id)
+        out_path = Path(settings.PROJECT_ROOT) / job_obj.output_file
+        if out_path.exists():
+            out_path.unlink()
+
+    def test_unauthenticated_requests_rejected(self):
+        self.client.credentials()  # clear auth
+        for url_name in ["institutional-dataset-list", "generation-job-list",
+                         "evaluation-list", "ml-utility-list"]:
+            resp = self.client.get(reverse(url_name))
+            self.assertIn(resp.status_code,
+                          (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN))
+
+    def test_upload_without_authorization_confirmation_rejected(self):
+        self.client.force_authenticate(user=self.user_a)
+        csv_bytes = b"x,y\n1,2\n3,4\n"
+        upload = SimpleUploadedFile("data.csv", csv_bytes, content_type="text/csv")
+        resp = self.client.post(
+            reverse("institutional-dataset-list"),
+            {"file": upload, "name": "data", "category": "institutional_generic",
+             "authorization_confirmed": "false"},
+            format="multipart",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_upload_non_csv_extension_rejected(self):
+        self.client.force_authenticate(user=self.user_a)
+        upload = SimpleUploadedFile("malware.exe", b"a,b\n1,2\n", content_type="application/octet-stream")
+        resp = self.client.post(
+            reverse("institutional-dataset-list"),
+            {"file": upload, "name": "bad", "category": "institutional_generic",
+             "authorization_confirmed": "true"},
+            format="multipart",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_privacy_config_saved_and_returned_on_confirm_metadata(self):
+        ds_id = self._upload_csv(self.user_a)
+        self.client.force_authenticate(user=self.user_a)
+        resp = self.client.post(
+            reverse("institutional-dataset-confirm-metadata", args=[ds_id]),
+            {
+                "column_overrides": {"x": "numerical", "y": "numerical", "z": "numerical"},
+                "preprocessing_config": {"missing_strategy": "keep", "excluded_columns": []},
+                "quasi_identifier_columns": ["x", "y"],
+                "sensitive_attribute_columns": ["z"],
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data["quasi_identifier_columns"], ["x", "y"])
+        self.assertEqual(resp.data["sensitive_attribute_columns"], ["z"])
+
+        # Verify persisted
+        ds = InstitutionalDataset.objects.get(id=ds_id)
+        self.assertEqual(ds.quasi_identifier_columns, ["x", "y"])
+        self.assertEqual(ds.sensitive_attribute_columns, ["z"])
+
+    def test_eval_version_fields_populated_after_generation(self):
+        self.client.force_authenticate(user=self.user_a)
+        resp = self.client.post(
+            reverse("generation-job-list"),
+            {"model_type": "gaussian_copula", "num_rows": 20, "random_seed": 5},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        job_id = resp.data["id"]
+        job = GenerationJob.objects.get(id=job_id)
+        self.assertNotEqual(job.fidelity_eval_version, "")
+        self.assertNotEqual(job.privacy_eval_version, "")
+
+        out_path = Path(settings.PROJECT_ROOT) / job.output_file
+        if out_path.exists():
+            out_path.unlink()

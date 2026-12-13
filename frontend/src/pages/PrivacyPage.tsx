@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Info, ShieldAlert } from "lucide-react";
+import { Info, ShieldAlert, ShieldOff } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { listDatasets, listJobs } from "../api";
 
@@ -10,7 +10,7 @@ function toNumericOrNull(val: unknown): number | null {
 
 function formatMetric(val: unknown, digits = 4): string {
   const num = toNumericOrNull(val);
-  return num !== null ? num.toFixed(digits) : "Unavailable";
+  return num !== null ? num.toFixed(digits) : "N/A";
 }
 
 export function PrivacyPage({ token }: { token: string }) {
@@ -26,7 +26,7 @@ export function PrivacyPage({ token }: { token: string }) {
     return j.dataset === selectedDataset;
   });
 
-  // Preserve null for unavailable metrics so missing values are never plotted as 0
+  // Preserve null for unavailable metrics — never plot as 0
   const chartData = completedJobs.map((j) => {
     const p = j.evaluation_json.privacy ?? {};
     return {
@@ -74,14 +74,27 @@ export function PrivacyPage({ token }: { token: string }) {
         </select>
       </div>
 
+      {/* Formal DP disclaimer — always visible */}
+      <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 flex items-start gap-3 text-xs text-rose-900">
+        <ShieldOff className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+        <div>
+          <strong>Formal Differential Privacy Status: NOT APPLIED.</strong> All metrics on this page are
+          empirical proximity indicators only. No formal Differential Privacy mechanism (ε, δ) has been
+          implemented. These results do not constitute a mathematical privacy guarantee and do not authorise
+          unrestricted data sharing.
+        </div>
+      </div>
+
       <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 flex items-start gap-3 text-xs text-amber-900">
         <ShieldAlert className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
         <div>
-          <strong>Methodological Note:</strong> Privacy metrics are evaluated using a dedicated synthesizer fitted strictly
-          on a member training split (never touching holdout non-members). Higher <code>NewRowSynthesis</code>,{" "}
-          <code>DCRBaselineProtection</code>, and <code>DisclosureProtection</code> indicate lower observed proximity;
-          for MIA, ROC-AUC near <code>0.50</code> and Attack Advantage near <code>0.00</code> indicate no better than
-          random guessing. These empirical indicators are <strong>not</strong> formal Differential Privacy guarantees.
+          <strong>Methodological Note:</strong> Privacy metrics are evaluated using a dedicated synthesizer fitted
+          strictly on a member training split (never touching holdout non-members). Higher{" "}
+          <code>NewRowSynthesis</code>, <code>DCRBaselineProtection</code>, and{" "}
+          <code>DisclosureProtection</code> indicate lower observed proximity. For MIA, ROC-AUC near{" "}
+          <code>0.50</code> and Attack Advantage near <code>0.00</code> indicate no better than random guessing.{" "}
+          <strong>DisclosureProtection</strong> is only computed when quasi-identifiers and sensitive columns are
+          configured for the dataset in Dataset Explorer — it displays N/A otherwise.
         </div>
       </div>
 
@@ -133,18 +146,19 @@ export function PrivacyPage({ token }: { token: string }) {
                 <th className="px-4 py-3">Near-Dup</th>
                 <th className="px-4 py-3">MIA ROC-AUC / Adv.</th>
                 <th className="px-4 py-3">MIA Sample (Cal / Test)</th>
+                <th className="px-4 py-3">Formal DP</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {isLoading ? (
                 <tr>
-                  <td colSpan={9} className="px-4 py-6 text-slate-500">
+                  <td colSpan={10} className="px-4 py-6 text-slate-500">
                     Loading privacy metrics...
                   </td>
                 </tr>
               ) : completedJobs.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="px-4 py-6 text-slate-500">
+                  <td colSpan={10} className="px-4 py-6 text-slate-500">
                     No completed experiments for this dataset selection.
                   </td>
                 </tr>
@@ -153,6 +167,7 @@ export function PrivacyPage({ token }: { token: string }) {
                   const p = j.evaluation_json.privacy ?? {};
                   const label = String(p.privacy_risk_label ?? "Unavailable");
                   const miaStatus = String(p.mia_status ?? "insufficient_sample");
+                  const disclosureApplicable = p.disclosure_applicable !== false;
                   return (
                     <tr key={j.id}>
                       <td className="px-4 py-3 font-semibold text-slate-900">
@@ -160,6 +175,9 @@ export function PrivacyPage({ token }: { token: string }) {
                           {j.model_type_display} <span className="text-slate-400">({j.id.slice(0, 6)})</span>
                         </div>
                         <div className="text-[11px] font-normal text-slate-500">{j.dataset_name}</div>
+                        {j.privacy_eval_version && (
+                          <div className="text-[10px] text-slate-400">eval v{j.privacy_eval_version}</div>
+                        )}
                       </td>
                       <td className="px-4 py-3">
                         <span className={`px-2 py-0.5 rounded-full font-medium ${riskBadge(label)}`}>{label}</span>
@@ -167,10 +185,18 @@ export function PrivacyPage({ token }: { token: string }) {
                       <td className="px-4 py-3">{formatMetric(p.new_row_synthesis)}</td>
                       <td className="px-4 py-3">{formatMetric(p.dcr_baseline_protection)}</td>
                       <td className="px-4 py-3">
-                        {p.disclosure_applicable === false
-                          ? <span title={String(p.disclosure_note ?? "")} className="text-slate-400 cursor-help">N/A ℹ️</span>
-                          : formatMetric(p.disclosure_protection)}
+                        {disclosureApplicable
+                          ? formatMetric(p.disclosure_protection)
+                          : (
+                            <span
+                              title={String(p.disclosure_note ?? "Configure quasi-identifiers and sensitive columns in Dataset Explorer.")}
+                              className="text-slate-400 cursor-help underline decoration-dotted"
+                            >
+                              N/A
+                            </span>
+                          )}
                       </td>
+                      <td className="px-4 py-3">
                         {formatMetric(p.dcr_mean, 3)} / {formatMetric(p.dcr_min, 3)}{" "}
                         {p.n_encoded_features ? `(${p.n_encoded_features}D)` : ""}
                       </td>
@@ -178,7 +204,7 @@ export function PrivacyPage({ token }: { token: string }) {
                       <td className="px-4 py-3">
                         {miaStatus === "completed"
                           ? `${formatMetric(p.mia_roc_auc)} / ${formatMetric(p.mia_attack_advantage)}`
-                          : "Insufficient sample"}
+                          : "N/A"}
                       </td>
                       <td className="px-4 py-3 text-slate-600">
                         {miaStatus === "completed"
@@ -186,7 +212,12 @@ export function PrivacyPage({ token }: { token: string }) {
                               p.mia_precision,
                               2
                             )}, Rec=${formatMetric(p.mia_recall, 2)})`
-                          : String(p.mia_note ?? j.evaluation_json?.evaluation_error ?? "Unavailable")}
+                          : String(p.mia_note ?? j.evaluation_json?.evaluation_error ?? "Insufficient sample")}
+                      </td>
+                      <td className="px-4 py-3">
+                        <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 font-medium">
+                          No
+                        </span>
                       </td>
                     </tr>
                   );
@@ -201,15 +232,21 @@ export function PrivacyPage({ token }: { token: string }) {
         <Info className="w-4 h-4 text-teal-600 shrink-0 mt-0.5" />
         <div className="space-y-1">
           <div>
-            <strong>Metric Definitions:</strong> <strong>NewRowSynthesis</strong> measures the share of synthetic rows
-            that are not exact copies of member records (1.0 = no exact match). <strong>DCRBaselineProtection</strong>{" "}
-            compares nearest-neighbor distances against a random baseline. <strong>DisclosureProtection</strong>{" "}
-            evaluates attribute inference from quasi-identifiers when applicable (unavailable if dataset lacks configured
-            quasi-identifiers/sensitive columns).
+            <strong>Metric Definitions:</strong> <strong>NewRowSynthesis</strong> — share of synthetic rows not
+            exactly matching any member record (1.0 = no exact match). <strong>DCRBaselineProtection</strong> —
+            compares nearest-neighbour distances against a random baseline (higher = more protected).{" "}
+            <strong>DisclosureProtection</strong> — attribute inference risk from quasi-identifiers; displays N/A
+            when quasi-identifiers and sensitive columns have not been configured for this dataset.
           </div>
           <div>
-            <strong>MIA Calibration:</strong> Attack thresholds are selected solely on a disjoint balanced calibration
-            split, then evaluated on independent balanced member vs. holdout test records.
+            <strong>MIA:</strong> Balanced split-calibrated empirical Membership Inference Attack. Threshold
+            selected solely on a disjoint calibration split; ROC-AUC and Advantage reported on an independent
+            test split. Baseline: ROC-AUC = 0.50, Advantage = 0.00 (random guessing).
+          </div>
+          <div>
+            <strong>Formal DP:</strong> None of these metrics constitute a formal Differential Privacy guarantee.
+            Configure quasi-identifiers and sensitive columns per dataset in Dataset Explorer to enable
+            DisclosureProtection evaluation.
           </div>
         </div>
       </section>
