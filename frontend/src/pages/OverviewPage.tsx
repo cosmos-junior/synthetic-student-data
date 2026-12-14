@@ -3,9 +3,10 @@ import { Link } from "react-router-dom";
 import { Activity, CheckCircle2, Database, FlaskConical, PlayCircle, XCircle } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { fetchDashboardSummary } from "../api";
+import { ErrorMessage } from "../components/common/ErrorMessage";
 
 export function OverviewPage({ token }: { token: string }) {
-  const { data, isLoading, error } = useQuery({
+  const { data, isLoading, error, refetch, isFetching } = useQuery({
     queryKey: ["dashboard-summary"],
     queryFn: () => fetchDashboardSummary(token),
   });
@@ -15,9 +16,12 @@ export function OverviewPage({ token }: { token: string }) {
   }
   if (error || !data) {
     return (
-      <div className="p-4 rounded-xl bg-red-50 border border-red-200 text-red-700 text-sm">
-        {error instanceof Error ? error.message : "Unable to load dashboard summary."}
-      </div>
+      <ErrorMessage
+        title="Unable to load dashboard"
+        message={error instanceof Error ? error.message : "We could not retrieve your dashboard information."}
+        onRetry={() => void refetch()}
+        isRetrying={isFetching}
+      />
     );
   }
 
