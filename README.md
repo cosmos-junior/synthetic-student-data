@@ -71,7 +71,9 @@ cd frontend && npm run build
 ```
 
 ## Data Protection & Limitations
-- Direct identifiers (`student_id`, etc.) are excluded from synthesizer training and regenerated synthetically (`IN700001`–`IN700500` for student records).
+- Dataset-selected direct identifiers are excluded from synthesizer training; built-in student data retains its existing `student_id` regeneration behavior.
+- Dataset Explorer supports reviewed, dataset-versioned privacy roles, outlier operations, and categorical case/whitespace standardisation. Outliers are retained and category labels are unchanged unless a user chooses otherwise; the uploaded CSV remains immutable.
+- Each new generation experiment snapshots privacy roles, column classifications, and preprocessing settings. Historical experiment details and PDF reports show the saved configuration, not later dataset edits.
 - Exported CSVs are neutralized against CSV formula injection.
 - Uploaded institutional CSVs are stored privately on disk and filtered per-user (`owner=request.user` / `created_by=request.user`).
 - **Privacy disclaimer:** `NewRowSynthesis`, `DCRBaselineProtection`, `DisclosureProtection`, and nearest-neighbor DCR are empirical privacy-risk indicators, **not** formal Differential Privacy ($\epsilon, \delta$) guarantees.

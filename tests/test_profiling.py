@@ -6,6 +6,7 @@ import pytest
 from src.synthetic_data.generate_demo_data import generate_demo_data
 from src.synthetic_data.profiling import (
     build_sdv_metadata,
+    detect_category_inconsistencies,
     profile_dataframe,
     sanitize_dataframe_for_export,
     validate_uploaded_csv,
@@ -65,3 +66,24 @@ def test_profile_dataframe_and_build_sdv_metadata():
     )
     meta_dict = metadata.to_dict()
     assert meta_dict["tables"]["student_records"]["columns"]["year_of_study"]["sdtype"] == "ordinal"
+
+
+def test_category_inconsistency_detection_only_groups_case_and_whitespace_variants():
+    df = pd.DataFrame(
+        {
+            "region": ["Nairobi", "nairobi", " Nairobi ", "Mombasa", "Mombasa  City"],
+            "amount": [1, 2, 3, 4, 5],
+        }
+    )
+
+    candidates = detect_category_inconsistencies(df, ["region"])
+    assert len(candidates) == 1
+    assert candidates[0]["column"] == "region"
+    assert {variant["value"] for variant in candidates[0]["variants"]} == {
+        "Nairobi",
+        "nairobi",
+        " Nairobi ",
+    }
+    assert candidates[0]["recommended"] == "Nairobi"
+    profile = profile_dataframe(df)
+    assert any(item["column"] == "region" for item in profile["quasi_identifier_candidates"])

@@ -75,8 +75,12 @@ def _resolve_job_dataset_context(job: GenerationJob) -> tuple:
     """
     if job.dataset is not None:
         source_path = settings.PROJECT_ROOT / job.dataset.file_path
+        if job.dataset_fingerprint and compute_file_sha256(source_path) != job.dataset_fingerprint:
+            raise ValueError("The uploaded dataset changed after this experiment was created.")
         raw_df = pd.read_csv(source_path)
-        prep_config = job.preprocessing_decisions or job.dataset.preprocessing_config or {}
+        privacy_snapshot = job.privacy_config_snapshot or {}
+        has_config_snapshot = "quasi_identifier_columns" in privacy_snapshot
+        prep_config = job.preprocessing_config_snapshot if has_config_snapshot else job.dataset.preprocessing_config or {}
         training_df, prep_decisions = apply_preprocessing(raw_df, prep_config)
         is_student_case = (
             job.dataset.category == InstitutionalDataset.Category.STUDENT_ACADEMIC
@@ -84,20 +88,35 @@ def _resolve_job_dataset_context(job: GenerationJob) -> tuple:
                 training_df.columns
             )
         )
-        id_cols = [
-            col for col, sdtype in job.dataset.column_overrides.items()
-            if sdtype == "id" and col in training_df.columns
-        ] or [c for c in job.dataset.profile_json.get("identifier_candidates", []) if c in training_df.columns]
+        overrides_snapshot = (
+            job.column_overrides_snapshot if has_config_snapshot else job.dataset.column_overrides
+        )
+        if has_config_snapshot:
+            id_cols = [
+                column for column in privacy_snapshot.get("direct_identifier_columns", [])
+                if column in training_df.columns
+            ]
+        else:
+            id_cols = [
+                col for col, sdtype in overrides_snapshot.items()
+                if sdtype == "id" and col in training_df.columns
+            ] or [c for c in job.dataset.profile_json.get("identifier_candidates", []) if c in training_df.columns]
         table_name = "records"
         model_df = training_df.drop(columns=id_cols, errors="ignore")
         overrides = {
-            k: v for k, v in job.dataset.column_overrides.items()
+            k: v for k, v in overrides_snapshot.items()
             if k in model_df.columns and v != "id"
         }
         metadata = build_sdv_metadata(model_df, table_name=table_name, column_overrides=overrides)
-        # Dataset-specific privacy configuration
-        quasi_id_cols = list(job.dataset.quasi_identifier_columns or [])
-        sensitive_cols = list(job.dataset.sensitive_attribute_columns or [])
+        privacy_excluded = set(privacy_snapshot.get("privacy_excluded_columns", []))
+        quasi_id_cols = list(
+            privacy_snapshot.get("quasi_identifier_columns", job.dataset.quasi_identifier_columns or [])
+        )
+        sensitive_cols = list(
+            privacy_snapshot.get("sensitive_attribute_columns", job.dataset.sensitive_attribute_columns or [])
+        )
+        quasi_id_cols = [column for column in quasi_id_cols if column not in privacy_excluded]
+        sensitive_cols = [column for column in sensitive_cols if column not in privacy_excluded]
         return raw_df, training_df, prep_decisions, model_df, id_cols, overrides, table_name, is_student_case, metadata, quasi_id_cols, sensitive_cols
 
     # Built-in student dataset
@@ -231,6 +250,8 @@ def _compute_job_evaluation_payload(
     return {
         "fidelity": fidelity,
         "privacy": privacy,
+        "privacy_configuration_snapshot": job.privacy_config_snapshot or {},
+        "preprocessing_configuration_snapshot": job.preprocessing_config_snapshot or prep_config,
         "ml_utility": ml_utility,
         "suitability_assessment": suitability,
     }
@@ -257,7 +278,9 @@ def evaluate_existing_job(job: GenerationJob) -> GenerationJob:
             metadata=metadata,
             overrides=overrides,
             id_cols=id_cols,
-            prep_config=job.preprocessing_decisions or (job.dataset.preprocessing_config if job.dataset else {}) or {},
+            prep_config=job.preprocessing_config_snapshot
+            if "quasi_identifier_columns" in (job.privacy_config_snapshot or {})
+            else (job.dataset.preprocessing_config if job.dataset else {}) or {},
             table_name=table_name,
             is_student_case=is_student_case,
             quasi_id_cols=quasi_id_cols,
@@ -301,9 +324,16 @@ def execute_generation_job(job: GenerationJob) -> GenerationJob:
             _resolve_job_dataset_context(job)
         )
         if job.dataset is not None:
-            prep_config = job.dataset.preprocessing_config or {}
-            job.dataset_fingerprint = job.dataset.file_sha256
-            job.metadata_version = job.dataset.metadata_version
+            has_config_snapshot = "quasi_identifier_columns" in (job.privacy_config_snapshot or {})
+            prep_config = (
+                job.preprocessing_config_snapshot
+                if has_config_snapshot
+                else job.dataset.preprocessing_config or {}
+            )
+            if not job.dataset_fingerprint:
+                job.dataset_fingerprint = job.dataset.file_sha256
+            if not job.metadata_version:
+                job.metadata_version = job.dataset.metadata_version
             job.preprocessing_decisions = prep_decisions
         else:
             default_path = settings.PROJECT_ROOT / "data" / "processed" / "student_training_data.csv"

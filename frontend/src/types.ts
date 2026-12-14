@@ -50,6 +50,8 @@ export interface DatasetProfile {
   datetime_columns: string[];
   identifier_candidates: string[];
   sensitive_candidates: string[];
+  quasi_identifier_candidates?: { column: string; reason: string }[];
+  privacy_suggestion_reasons?: Record<string, Record<string, string>>;
   columns: ColumnProfile[];
   correlation_matrix: Record<string, Record<string, number>>;
 }
@@ -72,15 +74,52 @@ export interface InstitutionalDataset {
   preprocessing_config?: {
     missing_strategy?: "keep" | "drop_rows" | "impute_median_mode";
     excluded_columns?: string[];
+    outlier_treatments?: OutlierTreatment[];
+    category_standardisations?: CategoryStandardisation[];
+    privacy_excluded_columns?: string[];
   };
+  preprocessing_history?: { metadata_version: number; saved_at: string; config: Record<string, unknown> }[];
   metadata_version?: number;
   metadata_confirmed: boolean;
   validation_warnings: string[];
   quasi_identifier_columns: string[];
   sensitive_attribute_columns: string[];
+  direct_identifier_columns: string[];
   owner_username: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface OutlierTreatment {
+  column: string;
+  operation: "retain" | "remove_rows" | "cap";
+  lower_bound?: number | null;
+  upper_bound?: number | null;
+}
+
+export interface OutlierDetail {
+  column: string;
+  detection_method: string;
+  lower_bound: number | null;
+  upper_bound: number | null;
+  outlier_count: number;
+  outlier_pct: number;
+  sample_values: number[];
+  col_min: number | null;
+  col_max: number | null;
+}
+
+export interface CategoryStandardisation {
+  column: string;
+  mapping: Record<string, string>;
+}
+
+export interface CategoryInconsistency {
+  column: string;
+  normalised_key: string;
+  variants: { value: string; count: number }[];
+  recommended: string;
+  total_affected: number;
 }
 
 export interface DatasetPreview {
@@ -109,6 +148,14 @@ export interface GenerationJob {
   dataset_fingerprint: string;
   metadata_version: number;
   preprocessing_decisions?: Record<string, unknown>;
+  preprocessing_config_snapshot?: Record<string, unknown>;
+  privacy_config_snapshot?: {
+    direct_identifier_columns?: string[];
+    quasi_identifier_columns?: string[];
+    sensitive_attribute_columns?: string[];
+    excluded_columns?: string[];
+  } | null;
+  column_overrides_snapshot?: Record<string, string>;
   model_type: ModelType;
   model_type_display: string;
   num_rows: number;
@@ -140,7 +187,12 @@ export interface GenerationJob {
   evaluation_json: {
     evaluation_error?: string;
     fidelity?: Record<string, number | null>;
-    privacy?: Record<string, number | string | null>;
+    privacy?: Record<string, unknown> & {
+      disclosure_protection_columns?: {
+        quasi_identifiers: string[];
+        sensitive_attributes: string[];
+      };
+    };
     ml_utility?: {
       target_column?: string;
       regression_target?: string;

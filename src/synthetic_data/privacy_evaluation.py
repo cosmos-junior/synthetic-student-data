@@ -374,6 +374,10 @@ def evaluate_privacy_risk(
         "privacy_risk_label": risk_band,
         "quasi_identifiers_used": known_cols,
         "sensitive_columns_used": sens_cols,
+        "disclosure_protection_columns": {
+            "quasi_identifiers": known_cols if disclosure_applicable else [],
+            "sensitive_attributes": sens_cols if disclosure_applicable else [],
+        },
         "reference_populations": {
             "dcr_and_new_row_synthesis": reference_population_label,
             "disclosure_protection": reference_population_label if disclosure_applicable else "unavailable",

@@ -59,6 +59,7 @@ class InstitutionalDataset(models.Model):
     metadata_json = models.JSONField(default=dict, blank=True)
     column_overrides = models.JSONField(default=dict, blank=True)
     preprocessing_config = models.JSONField(default=dict, blank=True)
+    preprocessing_history = models.JSONField(default=list, blank=True)
     metadata_version = models.PositiveIntegerField(default=1)
     metadata_confirmed = models.BooleanField(default=False)
     validation_warnings = models.JSONField(default=list, blank=True)
@@ -68,6 +69,7 @@ class InstitutionalDataset(models.Model):
     # These are dataset-specific and must NOT default to student-specific column names.
     quasi_identifier_columns = models.JSONField(default=list, blank=True)
     sensitive_attribute_columns = models.JSONField(default=list, blank=True)
+    direct_identifier_columns = models.JSONField(default=list, blank=True)
     owner = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
@@ -121,6 +123,9 @@ class GenerationJob(models.Model):
     dataset_fingerprint = models.CharField(max_length=64, blank=True)
     metadata_version = models.PositiveIntegerField(default=1)
     preprocessing_decisions = models.JSONField(default=dict, blank=True)
+    preprocessing_config_snapshot = models.JSONField(default=dict, blank=True)
+    privacy_config_snapshot = models.JSONField(default=dict, blank=True)
+    column_overrides_snapshot = models.JSONField(default=dict, blank=True)
     model_type = models.CharField(max_length=32, choices=ModelType.choices)
     num_rows = models.PositiveIntegerField(default=500)
     epochs = models.PositiveIntegerField(default=300)

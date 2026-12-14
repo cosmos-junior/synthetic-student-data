@@ -1154,3 +1154,245 @@ class SecurityAndOwnershipTests(APITestCase):
         if out_path.exists():
             out_path.unlink()
         self.client.delete(reverse("institutional-dataset-detail", args=[ds_id]))
+
+
+class ResearchReliabilityWorkflowTests(APITestCase):
+    def setUp(self):
+        User = get_user_model()
+        self.user = User.objects.create_user(
+            username="workflow_user", email="workflow@example.com", password="secure-password-123"
+        )
+        self.client.force_authenticate(user=self.user)
+        self.dataset_ids = []
+
+    def tearDown(self):
+        for dataset in InstitutionalDataset.objects.filter(id__in=self.dataset_ids):
+            path = Path(settings.PROJECT_ROOT) / dataset.file_path
+            if path.exists():
+                path.unlink()
+            dataset.delete()
+
+    def _upload(self):
+        csv_text = (
+            "record_id,region,condition,amount\n"
+            "R001,north,low,10\n"
+            "R002,NORTH,high,11\n"
+            "R003, north ,low,12\n"
+            "R004,south,high,13\n"
+            "R005,south,low,14\n"
+            "R006,north,high,1000\n"
+        )
+        upload = SimpleUploadedFile("workflow.csv", csv_text.encode(), content_type="text/csv")
+        response = self.client.post(
+            reverse("institutional-dataset-list"),
+            {
+                "file": upload,
+                "name": "Generic workflow",
+                "category": "institutional_generic",
+                "authorization_confirmed": "true",
+            },
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.dataset_ids.append(response.data["id"])
+        return response.data
+
+    def _confirm(self, dataset, **overrides):
+        payload = {
+            "column_overrides": {
+                "record_id": "id",
+                "region": "categorical",
+                "condition": "categorical",
+                "amount": "numerical",
+            },
+            "metadata_version": dataset["metadata_version"],
+            "direct_identifier_columns": ["record_id"],
+            "quasi_identifier_columns": ["region"],
+            "sensitive_attribute_columns": ["condition"],
+            "privacy_excluded_columns": ["amount"],
+            "preprocessing_config": {"missing_strategy": "keep", "excluded_columns": []},
+            **overrides,
+        }
+        return self.client.post(
+            reverse("institutional-dataset-confirm-metadata", args=[dataset["id"]]),
+            payload,
+            format="json",
+        )
+
+    def test_privacy_roles_outliers_categories_and_original_data_are_persisted(self):
+        import pandas as pd
+        from datasets.services.preprocessing_service import apply_preprocessing, apply_preprocessing_train_test
+
+        dataset = self._upload()
+        source_path = Path(settings.PROJECT_ROOT) / InstitutionalDataset.objects.get(id=dataset["id"]).file_path
+        original_bytes = source_path.read_bytes()
+
+        outlier_resp = self.client.get(
+            reverse("institutional-dataset-outlier-details", args=[dataset["id"]])
+        )
+        self.assertEqual(outlier_resp.status_code, status.HTTP_200_OK)
+        amount_outlier = next(item for item in outlier_resp.data["outliers"] if item["column"] == "amount")
+        self.assertEqual(amount_outlier["detection_method"], "IQR (1.5 × IQR rule)")
+        self.assertEqual(amount_outlier["outlier_count"], 1)
+        self.assertEqual(amount_outlier["sample_values"], [1000.0])
+        self.assertLess(amount_outlier["lower_bound"], amount_outlier["upper_bound"])
+
+        category_resp = self.client.get(
+            reverse("institutional-dataset-category-inconsistencies", args=[dataset["id"]])
+        )
+        self.assertEqual(category_resp.status_code, status.HTTP_200_OK)
+        region_candidate = next(
+            item for item in category_resp.data["inconsistencies"] if item["column"] == "region"
+        )
+        self.assertEqual(
+            {item["value"] for item in region_candidate["variants"]},
+            {"north", "NORTH", " north "},
+        )
+        self.assertFalse(any(item["column"] == "condition" for item in category_resp.data["inconsistencies"]))
+
+        confirm = self._confirm(
+            dataset,
+            outlier_treatments=[
+                {
+                    "column": "amount",
+                    "operation": "cap",
+                    "lower_bound": amount_outlier["lower_bound"],
+                    "upper_bound": amount_outlier["upper_bound"],
+                }
+            ],
+            category_standardisations=[
+                {"column": "region", "mapping": {"NORTH": "north", " north ": "north"}}
+            ],
+        )
+        self.assertEqual(confirm.status_code, status.HTTP_200_OK, confirm.data)
+        saved = InstitutionalDataset.objects.get(id=dataset["id"])
+        self.assertEqual(saved.direct_identifier_columns, ["record_id"])
+        self.assertEqual(saved.quasi_identifier_columns, ["region"])
+        self.assertEqual(saved.sensitive_attribute_columns, ["condition"])
+        self.assertEqual(saved.preprocessing_history[-1]["config"]["outlier_treatments"][0]["operation"], "cap")
+        self.assertEqual(saved.preprocessing_history[-1]["config"]["category_standardisations"][0]["column"], "region")
+
+        raw_df = pd.read_csv(source_path)
+        processed, decisions = apply_preprocessing(raw_df, saved.preprocessing_config)
+        self.assertEqual(len(processed), len(raw_df))
+        self.assertLessEqual(processed["amount"].max(), amount_outlier["upper_bound"])
+        self.assertEqual(processed["region"].nunique(), 2)
+        self.assertEqual(decisions["outlier_treatments_applied"][0]["operation"], "cap")
+        self.assertEqual(source_path.read_bytes(), original_bytes)
+
+        remove_df, remove_decisions = apply_preprocessing(
+            raw_df,
+            {
+                "outlier_treatments": [
+                    {
+                        "column": "amount",
+                        "operation": "remove_rows",
+                        "lower_bound": amount_outlier["lower_bound"],
+                        "upper_bound": amount_outlier["upper_bound"],
+                    }
+                ]
+            },
+        )
+        self.assertEqual(len(remove_df), len(raw_df) - 1)
+        self.assertEqual(remove_decisions["rows_removed_by_outlier_treatment"], 1)
+        self.assertEqual(source_path.read_bytes(), original_bytes)
+
+        train_processed, holdout_processed = apply_preprocessing_train_test(
+            raw_df,
+            raw_df.iloc[[5]],
+            {
+                "outlier_treatments": [
+                    {
+                        "column": "amount",
+                        "operation": "remove_rows",
+                        "lower_bound": amount_outlier["lower_bound"],
+                        "upper_bound": amount_outlier["upper_bound"],
+                    }
+                ]
+            },
+        )
+        self.assertEqual(len(train_processed), len(raw_df) - 1)
+        self.assertEqual(len(holdout_processed), 1)
+        self.assertEqual(holdout_processed["amount"].iloc[0], 1000)
+
+    def test_invalid_columns_overlaps_and_stale_dataset_version_are_rejected(self):
+        dataset = self._upload()
+        invalid = self._confirm(dataset, direct_identifier_columns=["missing_column"])
+        self.assertEqual(invalid.status_code, status.HTTP_400_BAD_REQUEST)
+
+        overlap = self._confirm(dataset, sensitive_attribute_columns=["region"])
+        self.assertEqual(overlap.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("privacy_configuration", overlap.data)
+
+        valid = self._confirm(dataset)
+        self.assertEqual(valid.status_code, status.HTTP_200_OK)
+        stale = self._confirm(dataset)
+        self.assertEqual(stale.status_code, status.HTTP_409_CONFLICT)
+
+    def test_category_suggestion_can_be_rejected_without_automatic_merging(self):
+        import pandas as pd
+        from datasets.services.preprocessing_service import apply_preprocessing
+
+        dataset = self._upload()
+        response = self.client.get(
+            reverse("institutional-dataset-category-inconsistencies", args=[dataset["id"]])
+        )
+        self.assertTrue(any(item["column"] == "region" for item in response.data["inconsistencies"]))
+        confirmed = self._confirm(dataset, category_standardisations=[])
+        self.assertEqual(confirmed.status_code, status.HTTP_200_OK, confirmed.data)
+        saved = InstitutionalDataset.objects.get(id=dataset["id"])
+        self.assertEqual(saved.preprocessing_config["category_standardisations"], [])
+
+        source_path = Path(settings.PROJECT_ROOT) / InstitutionalDataset.objects.get(id=dataset["id"]).file_path
+        original = pd.read_csv(source_path)
+        processed, _ = apply_preprocessing(original, saved.preprocessing_config)
+        self.assertEqual(processed["region"].nunique(), original["region"].nunique())
+
+    def test_experiment_preserves_privacy_preprocessing_and_metadata_snapshots(self):
+        dataset = self._upload()
+        confirmed = self._confirm(
+            dataset,
+            outlier_treatments=[{"column": "amount", "operation": "retain"}],
+        )
+        self.assertEqual(confirmed.status_code, status.HTTP_200_OK, confirmed.data)
+        version = confirmed.data["metadata_version"]
+
+        with patch("datasets.views.run_generation_experiment_task.delay"):
+            created = self.client.post(
+                reverse("generation-job-list"),
+                {
+                    "dataset": dataset["id"],
+                    "metadata_version": version,
+                    "model_type": "gaussian_copula",
+                    "num_rows": 20,
+                },
+                format="json",
+            )
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(created.data["metadata_version"], version)
+        self.assertEqual(created.data["privacy_config_snapshot"]["quasi_identifier_columns"], ["region"])
+        self.assertEqual(created.data["preprocessing_config_snapshot"]["outlier_treatments"][0]["operation"], "retain")
+
+        current_dataset = InstitutionalDataset.objects.get(id=dataset["id"])
+        changed = self.client.post(
+            reverse("institutional-dataset-confirm-metadata", args=[dataset["id"]]),
+            {
+                "metadata_version": version,
+                "column_overrides": current_dataset.column_overrides,
+                "direct_identifier_columns": current_dataset.direct_identifier_columns,
+                "quasi_identifier_columns": ["condition"],
+                "sensitive_attribute_columns": ["region"],
+                "privacy_excluded_columns": ["amount"],
+                "preprocessing_config": {
+                    **current_dataset.preprocessing_config,
+                    "missing_strategy": "impute_median_mode",
+                },
+            },
+            format="json",
+        )
+        self.assertEqual(changed.status_code, status.HTTP_200_OK, changed.data)
+
+        job = GenerationJob.objects.get(id=created.data["id"])
+        self.assertEqual(job.metadata_version, version)
+        self.assertEqual(job.privacy_config_snapshot["quasi_identifier_columns"], ["region"])
+        self.assertEqual(job.preprocessing_config_snapshot["missing_strategy"], "keep")

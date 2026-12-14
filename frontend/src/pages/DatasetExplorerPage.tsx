@@ -3,7 +3,14 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import { AlertTriangle, CheckCircle2, Search } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { confirmDatasetMetadata, listDatasets, previewDataset } from "../api";
+import {
+  confirmDatasetMetadata,
+  fetchCategoryInconsistencies,
+  fetchOutlierDetails,
+  listDatasets,
+  previewDataset,
+} from "../api";
+import type { CategoryStandardisation, OutlierTreatment } from "../types";
 
 const SDTYPE_OPTIONS = ["numerical", "categorical", "ordinal", "datetime", "boolean", "id"];
 
@@ -17,6 +24,14 @@ export function DatasetExplorerPage({ token }: { token: string }) {
   const [overrides, setOverrides] = useState<Record<string, string>>({});
   const [missingStrategy, setMissingStrategy] = useState<"keep" | "drop_rows" | "impute_median_mode">("keep");
   const [excludedCols, setExcludedCols] = useState<string[]>([]);
+  const [directIdCols, setDirectIdCols] = useState<string[]>([]);
+  const [quasiIdCols, setQuasiIdCols] = useState<string[]>([]);
+  const [sensitiveCols, setSensitiveCols] = useState<string[]>([]);
+  const [privacyExcludedCols, setPrivacyExcludedCols] = useState<string[]>([]);
+  const [outlierTreatments, setOutlierTreatments] = useState<Record<string, OutlierTreatment>>({});
+  const [categoryDecisions, setCategoryDecisions] = useState<
+    Record<string, { accepted: boolean; canonical: string }>
+  >({});
   const [confirmMsg, setConfirmMsg] = useState<string | null>(null);
   const [confirmErr, setConfirmErr] = useState<string | null>(null);
   const queryClient = useQueryClient();
@@ -33,8 +48,61 @@ export function DatasetExplorerPage({ token }: { token: string }) {
       setOverrides(activeDataset.column_overrides ?? {});
       setMissingStrategy(activeDataset.preprocessing_config?.missing_strategy ?? "keep");
       setExcludedCols(activeDataset.preprocessing_config?.excluded_columns ?? []);
+      setDirectIdCols(
+        activeDataset.direct_identifier_columns?.length
+          ? activeDataset.direct_identifier_columns
+          : Object.entries(activeDataset.column_overrides ?? {})
+              .filter(([, sdtype]) => sdtype === "id")
+              .map(([column]) => column)
+      );
+      setQuasiIdCols(activeDataset.quasi_identifier_columns ?? []);
+      setSensitiveCols(activeDataset.sensitive_attribute_columns ?? []);
+      setPrivacyExcludedCols(activeDataset.preprocessing_config?.privacy_excluded_columns ?? []);
+      setOutlierTreatments(
+        Object.fromEntries(
+          (activeDataset.preprocessing_config?.outlier_treatments ?? []).map((treatment) => [
+            treatment.column,
+            treatment,
+          ])
+        )
+      );
+      setCategoryDecisions({});
     }
   }, [activeDataset?.id]);
+
+  const { data: outlierData } = useQuery({
+    queryKey: ["dataset-outliers", activeDataset?.id],
+    queryFn: () => fetchOutlierDetails(token, activeDataset!.id),
+    enabled: Boolean(activeDataset),
+  });
+
+  const { data: categoryData } = useQuery({
+    queryKey: ["dataset-category-inconsistencies", activeDataset?.id],
+    queryFn: () => fetchCategoryInconsistencies(token, activeDataset!.id),
+    enabled: Boolean(activeDataset),
+  });
+
+  useEffect(() => {
+    if (!activeDataset || !categoryData) return;
+    setCategoryDecisions((previous) => {
+      const next = { ...previous };
+      for (const candidate of categoryData.inconsistencies) {
+        const key = JSON.stringify([candidate.column, candidate.normalised_key]);
+        if (next[key]) continue;
+        const saved = activeDataset.preprocessing_config?.category_standardisations?.find(
+          (rule) => rule.column === candidate.column
+        );
+        const mappedValues = saved
+          ? candidate.variants.map((variant) => saved.mapping[variant.value]).filter(Boolean)
+          : [];
+        next[key] = {
+          accepted: mappedValues.length > 0,
+          canonical: mappedValues[0] ?? candidate.recommended,
+        };
+      }
+      return next;
+    });
+  }, [activeDataset?.id, categoryData]);
 
   const { data: preview, isLoading: previewLoading } = useQuery({
     queryKey: ["dataset-preview", activeDataset?.id, page, search, sortBy, sortDir],
@@ -50,14 +118,67 @@ export function DatasetExplorerPage({ token }: { token: string }) {
   });
 
   const confirmMutation = useMutation({
-    mutationFn: () =>
-      confirmDatasetMetadata(token, activeDataset!.id, overrides, {
-        missing_strategy: missingStrategy,
-        excluded_columns: excludedCols,
-      }),
+    mutationFn: () => {
+      const previousRules = activeDataset!.preprocessing_config?.category_standardisations ?? [];
+      const mergedMappings = new Map<string, Record<string, string>>();
+      previousRules.forEach((rule) => mergedMappings.set(rule.column, { ...rule.mapping }));
+      for (const candidate of categoryData?.inconsistencies ?? []) {
+        const key = JSON.stringify([candidate.column, candidate.normalised_key]);
+        const mapping = mergedMappings.get(candidate.column) ?? {};
+        candidate.variants.forEach(({ value }) => delete mapping[value]);
+        const decision = categoryDecisions[key];
+        if (decision?.accepted) {
+          candidate.variants.forEach(({ value }) => {
+            if (value !== decision.canonical) mapping[value] = decision.canonical;
+          });
+        }
+        mergedMappings.set(candidate.column, mapping);
+      }
+      const categoryStandardisations: CategoryStandardisation[] = Array.from(mergedMappings)
+        .map(([column, mapping]) => ({ column, mapping }))
+        .filter((rule) => Object.keys(rule.mapping).length > 0);
+
+      const treatments: OutlierTreatment[] = (outlierData?.outliers ?? []).map((outlier) => {
+        const saved = activeDataset!.preprocessing_config?.outlier_treatments?.find(
+          (item) => item.column === outlier.column
+        );
+        return (
+          outlierTreatments[outlier.column] ??
+          saved ?? {
+            column: outlier.column,
+            operation: "retain",
+            lower_bound: outlier.lower_bound,
+            upper_bound: outlier.upper_bound,
+          }
+        );
+      });
+      const detectedColumns = new Set((outlierData?.outliers ?? []).map((item) => item.column));
+      (activeDataset!.preprocessing_config?.outlier_treatments ?? []).forEach((treatment) => {
+        if (!detectedColumns.has(treatment.column)) treatments.push(treatment);
+      });
+
+      return confirmDatasetMetadata(
+        token,
+        activeDataset!.id,
+        overrides,
+        {
+          ...(activeDataset!.preprocessing_config ?? {}),
+          missing_strategy: missingStrategy,
+          excluded_columns: excludedCols,
+          privacy_excluded_columns: privacyExcludedCols,
+        },
+        quasiIdCols,
+        sensitiveCols,
+        treatments,
+        categoryStandardisations,
+        directIdCols,
+        activeDataset!.metadata_version ?? 1,
+        privacyExcludedCols
+      );
+    },
     onSuccess: () => {
       setConfirmErr(null);
-      setConfirmMsg("SDV metadata and preprocessing configuration confirmed.");
+      setConfirmMsg("Dataset privacy and preprocessing settings saved.");
       void queryClient.invalidateQueries({ queryKey: ["datasets"] });
     },
     onError: (err) => {
@@ -82,13 +203,87 @@ export function DatasetExplorerPage({ token }: { token: string }) {
     outliers: c.stats?.outlier_count ?? 0,
   }));
 
+  const toggleRole = (
+    column: string,
+    role: "direct" | "quasi" | "sensitive" | "excluded" | "privacy-excluded",
+    checked: boolean
+  ) => {
+    if (role === "excluded") {
+      setExcludedCols((current) => checked ? [...current.filter((item) => item !== column), column] : current.filter((item) => item !== column));
+      if (checked) {
+        setDirectIdCols((current) => current.filter((item) => item !== column));
+        setQuasiIdCols((current) => current.filter((item) => item !== column));
+        setSensitiveCols((current) => current.filter((item) => item !== column));
+        setPrivacyExcludedCols((current) => current.filter((item) => item !== column));
+        setOverrides((current) => ({
+          ...current,
+          [column]: profile.columns.find((item) => item.name === column)?.detected_sdtype === "id"
+            ? "categorical"
+            : profile.columns.find((item) => item.name === column)?.detected_sdtype ?? "categorical",
+        }));
+      }
+      return;
+    }
+
+    if (role === "privacy-excluded") {
+      setPrivacyExcludedCols((current) =>
+        checked ? [...current.filter((item) => item !== column), column] : current.filter((item) => item !== column)
+      );
+      if (checked) {
+        setDirectIdCols((current) => current.filter((item) => item !== column));
+        setQuasiIdCols((current) => current.filter((item) => item !== column));
+        setSensitiveCols((current) => current.filter((item) => item !== column));
+        if (overrides[column] === "id") {
+          setOverrides((current) => ({ ...current, [column]: "categorical" }));
+        }
+      }
+      return;
+    }
+
+    setExcludedCols((current) => current.filter((item) => item !== column));
+    setPrivacyExcludedCols((current) => current.filter((item) => item !== column));
+    if (role === "direct") {
+      setDirectIdCols((current) => checked ? [...current.filter((item) => item !== column), column] : current.filter((item) => item !== column));
+      setOverrides((current) => ({
+        ...current,
+        [column]: checked
+          ? "id"
+          : (profile.columns.find((item) => item.name === column)?.detected_sdtype === "id"
+              ? "categorical"
+              : profile.columns.find((item) => item.name === column)?.detected_sdtype ?? "categorical"),
+      }));
+      if (checked) {
+        setQuasiIdCols((current) => current.filter((item) => item !== column));
+        setSensitiveCols((current) => current.filter((item) => item !== column));
+      }
+    } else if (role === "quasi") {
+      setQuasiIdCols((current) => checked ? [...current.filter((item) => item !== column), column] : current.filter((item) => item !== column));
+      if (checked) {
+        setDirectIdCols((current) => current.filter((item) => item !== column));
+        setSensitiveCols((current) => current.filter((item) => item !== column));
+        if (overrides[column] === "id") {
+          setOverrides((current) => ({ ...current, [column]: "categorical" }));
+        }
+      }
+    } else {
+      setSensitiveCols((current) => checked ? [...current.filter((item) => item !== column), column] : current.filter((item) => item !== column));
+      if (checked) {
+        setDirectIdCols((current) => current.filter((item) => item !== column));
+        setQuasiIdCols((current) => current.filter((item) => item !== column));
+        if (overrides[column] === "id") {
+          setOverrides((current) => ({ ...current, [column]: "categorical" }));
+        }
+      }
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-slate-900">Dataset Explorer &amp; Metadata</h1>
+          <h1 className="text-2xl font-bold text-slate-900">Dataset Explorer</h1>
           <p className="text-sm text-slate-500">
-            Inspect statistical profiling, configure preprocessing, and confirm SDV column classifications.
+            Review metadata, privacy roles, and user-controlled preprocessing for this dataset version.
           </p>
         </div>
         <select
@@ -174,7 +369,7 @@ export function DatasetExplorerPage({ token }: { token: string }) {
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold cursor-pointer"
           >
             <CheckCircle2 className="w-4 h-4" />
-            {confirmMutation.isPending ? "Saving..." : "Confirm Metadata & Preprocessing"}
+            {confirmMutation.isPending ? "Saving..." : "Save Dataset Configuration"}
           </button>
         </div>
 
@@ -191,6 +386,76 @@ export function DatasetExplorerPage({ token }: { token: string }) {
           </select>
         </div>
 
+        <section className="rounded-lg border border-slate-200 p-4 space-y-3">
+          <div>
+            <h3 className="font-semibold text-slate-900">Privacy Configuration</h3>
+            <p className="text-xs text-slate-500">
+              Suggestions use identifier/name profiling and moderate-cardinality rules. Review each choice; selected roles must be distinct.
+            </p>
+          </div>
+          <div className="grid gap-4 lg:grid-cols-2">
+            <div className="space-y-2">
+              <h4 className="text-xs font-semibold text-slate-700">Quasi-identifiers</h4>
+              {profile.columns.map((col) => {
+                const suggestion = profile.quasi_identifier_candidates?.find((item) => item.column === col.name);
+                return (
+                  <label key={`qi-${col.name}`} className="flex items-start gap-2 text-xs">
+                    <input
+                      type="checkbox"
+                      checked={quasiIdCols.includes(col.name)}
+                      disabled={excludedCols.includes(col.name) || privacyExcludedCols.includes(col.name) || directIdCols.includes(col.name)}
+                      onChange={(event) => toggleRole(col.name, "quasi", event.target.checked)}
+                    />
+                    <span>
+                      <span className="font-medium">{col.name}</span>
+                      {suggestion && <span className="block text-slate-500">{suggestion.reason}</span>}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+            <div className="space-y-2">
+              <h4 className="text-xs font-semibold text-slate-700">Sensitive attributes</h4>
+              {profile.columns.map((col) => (
+                <label key={`sensitive-${col.name}`} className="flex items-start gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={sensitiveCols.includes(col.name)}
+                    disabled={excludedCols.includes(col.name) || privacyExcludedCols.includes(col.name) || directIdCols.includes(col.name) || quasiIdCols.includes(col.name)}
+                    onChange={(event) => toggleRole(col.name, "sensitive", event.target.checked)}
+                  />
+                  <span>
+                    <span className="font-medium">{col.name}</span>
+                    {profile.sensitive_candidates.includes(col.name) && (
+                      <span className="block text-slate-500">Suggested by a broad sensitive-term name rule; verify for this dataset.</span>
+                    )}
+                  </span>
+                </label>
+              ))}
+            </div>
+          </div>
+          <p className="text-xs text-slate-500">
+            Direct identifiers are excluded from synthesizer inputs. DisclosureProtection uses only the selected quasi-identifiers and sensitive attributes remaining after preprocessing.
+          </p>
+          <div className="border-t border-slate-200 pt-3">
+            <h4 className="mb-2 text-xs font-semibold text-slate-700">Exclude from privacy evaluation</h4>
+            <div className="grid gap-2 sm:grid-cols-2">
+              {profile.columns.map((col) => (
+                <label key={`privacy-excluded-${col.name}`} className="flex items-center gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    aria-label={`Exclude ${col.name} from privacy evaluation`}
+                    checked={privacyExcludedCols.includes(col.name)}
+                    disabled={excludedCols.includes(col.name) || directIdCols.includes(col.name) || quasiIdCols.includes(col.name) || sensitiveCols.includes(col.name)}
+                    onChange={(event) => toggleRole(col.name, "privacy-excluded", event.target.checked)}
+                  />
+                  <span>{col.name}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+        </section>
+
         {confirmMsg && (
           <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs">
             {confirmMsg}
@@ -205,6 +470,7 @@ export function DatasetExplorerPage({ token }: { token: string }) {
             <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase">
               <tr>
                 <th className="px-3 py-2">Exclude</th>
+                <th className="px-3 py-2">Direct ID</th>
                 <th className="px-3 py-2">Column</th>
                 <th className="px-3 py-2">SDV Type</th>
                 <th className="px-3 py-2">Unique</th>
@@ -219,19 +485,32 @@ export function DatasetExplorerPage({ token }: { token: string }) {
                   <td className="px-3 py-2">
                     <input
                       type="checkbox"
+                      aria-label={`Exclude column ${col.name}`}
                       checked={excludedCols.includes(col.name)}
-                      onChange={(e) =>
-                        setExcludedCols((prev) =>
-                          e.target.checked ? [...prev, col.name] : prev.filter((x) => x !== col.name)
-                        )
-                      }
+                      onChange={(e) => toggleRole(col.name, "excluded", e.target.checked)}
+                    />
+                  </td>
+                  <td className="px-3 py-2">
+                    <input
+                      type="checkbox"
+                      aria-label={`Direct identifier ${col.name}`}
+                      checked={directIdCols.includes(col.name)}
+                      disabled={excludedCols.includes(col.name) || privacyExcludedCols.includes(col.name)}
+                      onChange={(e) => toggleRole(col.name, "direct", e.target.checked)}
                     />
                   </td>
                   <td className="px-3 py-2 font-medium text-slate-900">{col.name}</td>
                   <td className="px-3 py-2">
                     <select
                       value={overrides[col.name] ?? col.detected_sdtype}
-                      onChange={(e) => setOverrides((prev) => ({ ...prev, [col.name]: e.target.value }))}
+                      onChange={(e) => {
+                        setOverrides((prev) => ({ ...prev, [col.name]: e.target.value }));
+                        if (e.target.value === "id") {
+                          toggleRole(col.name, "direct", true);
+                        } else if (directIdCols.includes(col.name)) {
+                          setDirectIdCols((current) => current.filter((item) => item !== col.name));
+                        }
+                      }}
                       className="px-2 py-1 border border-slate-200 rounded bg-white"
                     >
                       {SDTYPE_OPTIONS.map((t) => (
@@ -267,6 +546,158 @@ export function DatasetExplorerPage({ token }: { token: string }) {
             </tbody>
           </table>
         </div>
+      </section>
+
+      <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+        <div>
+          <h2 className="text-base font-semibold text-slate-900">Outlier Review</h2>
+          <p className="text-xs text-slate-500">IQR outliers are retained unless you explicitly choose a treatment. Original uploaded data is unchanged.</p>
+        </div>
+        {(outlierData?.outliers ?? []).length === 0 ? (
+          <p className="text-xs text-slate-500">No numeric outliers were identified in the current profile.</p>
+        ) : (
+          <div className="space-y-3">
+            {outlierData!.outliers.map((outlier) => {
+              const treatment = outlierTreatments[outlier.column] ?? {
+                column: outlier.column,
+                operation: "retain" as const,
+                lower_bound: outlier.lower_bound,
+                upper_bound: outlier.upper_bound,
+              };
+              return (
+                <div key={outlier.column} className="grid gap-3 rounded-lg border border-slate-200 p-3 text-xs md:grid-cols-2">
+                  <div className="space-y-1">
+                    <div className="font-semibold text-slate-900">{outlier.column} · {outlier.detection_method}</div>
+                    <div>Affected: {outlier.outlier_count} ({outlier.outlier_pct}%)</div>
+                    <div>Profile bounds: {outlier.lower_bound ?? "—"} to {outlier.upper_bound ?? "—"}</div>
+                    <div className="text-slate-500">Representative values: {outlier.sample_values.join(", ") || "—"}</div>
+                  </div>
+                  <div className="flex flex-wrap items-end gap-2">
+                    <label className="space-y-1">
+                      <span className="block">Operation</span>
+                      <select
+                        aria-label={`Outlier operation ${outlier.column}`}
+                        value={treatment.operation}
+                        onChange={(event) =>
+                          setOutlierTreatments((current) => ({
+                            ...current,
+                            [outlier.column]: { ...treatment, operation: event.target.value as OutlierTreatment["operation"] },
+                          }))
+                        }
+                        className="block rounded border border-slate-300 bg-white px-2 py-1.5"
+                      >
+                        <option value="retain">Retain</option>
+                        <option value="remove_rows">Remove affected records</option>
+                        <option value="cap">Cap values</option>
+                      </select>
+                    </label>
+                    {(treatment.operation === "cap" || treatment.operation === "remove_rows") && (
+                      <>
+                        <label className="space-y-1">
+                          <span className="block">Lower boundary</span>
+                          <input
+                            type="number"
+                            value={treatment.lower_bound ?? ""}
+                            onChange={(event) =>
+                              setOutlierTreatments((current) => ({
+                                ...current,
+                                [outlier.column]: { ...treatment, lower_bound: event.target.value === "" ? null : Number(event.target.value) },
+                              }))
+                            }
+                            className="block w-28 rounded border border-slate-300 px-2 py-1.5"
+                          />
+                        </label>
+                        <label className="space-y-1">
+                          <span className="block">Upper boundary</span>
+                          <input
+                            type="number"
+                            value={treatment.upper_bound ?? ""}
+                            onChange={(event) =>
+                              setOutlierTreatments((current) => ({
+                                ...current,
+                                [outlier.column]: { ...treatment, upper_bound: event.target.value === "" ? null : Number(event.target.value) },
+                              }))
+                            }
+                            className="block w-28 rounded border border-slate-300 px-2 py-1.5"
+                          />
+                        </label>
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+        <div>
+          <h2 className="text-base font-semibold text-slate-900">Category Standardisation</h2>
+          <p className="text-xs text-slate-500">Only case/whitespace variants are suggested. The most frequent spelling is recommended; no categories are merged until you accept a reviewed mapping.</p>
+        </div>
+        {(categoryData?.inconsistencies ?? []).length === 0 ? (
+          <p className="text-xs text-slate-500">No likely case or whitespace inconsistencies were identified.</p>
+        ) : (
+          <div className="space-y-3">
+            {categoryData!.inconsistencies.map((candidate) => {
+              const key = JSON.stringify([candidate.column, candidate.normalised_key]);
+              const decision = categoryDecisions[key] ?? { accepted: false, canonical: candidate.recommended };
+              return (
+                <div key={key} className="flex flex-col gap-3 rounded-lg border border-slate-200 p-3 text-xs md:flex-row md:items-center md:justify-between">
+                  <div>
+                    <div className="font-semibold text-slate-900">{candidate.column} · {candidate.total_affected} values</div>
+                    <div className="text-slate-600">
+                      {candidate.variants.map((variant) => `${JSON.stringify(variant.value)} (${variant.count})`).join(" · ")}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-end gap-2">
+                    <label className="space-y-1">
+                      <span className="block">Standard representation</span>
+                      <input
+                        aria-label={`Standard value ${key}`}
+                        value={decision.canonical}
+                        onChange={(event) =>
+                          setCategoryDecisions((current) => ({
+                            ...current,
+                            [key]: { ...decision, canonical: event.target.value },
+                          }))
+                        }
+                        className="block min-w-36 rounded border border-slate-300 px-2 py-1.5"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      aria-pressed={decision.accepted}
+                      onClick={() =>
+                        setCategoryDecisions((current) => ({
+                          ...current,
+                          [key]: { ...decision, accepted: true },
+                        }))
+                      }
+                      className={`rounded px-3 py-1.5 font-semibold ${decision.accepted ? "bg-emerald-100 text-emerald-800" : "border border-slate-300 text-slate-700"}`}
+                    >
+                      Accept
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={!decision.accepted}
+                      onClick={() =>
+                        setCategoryDecisions((current) => ({
+                          ...current,
+                          [key]: { ...decision, accepted: false },
+                        }))
+                      }
+                      className={`rounded px-3 py-1.5 font-semibold ${!decision.accepted ? "bg-slate-100 text-slate-700" : "border border-slate-300 text-slate-700"}`}
+                    >
+                      Reject
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </section>
 
       <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">

@@ -1,6 +1,8 @@
 """PDF evaluation report builder service."""
 
 import io
+import json
+from xml.sax.saxutils import escape
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet
@@ -31,7 +33,15 @@ def build_experiment_pdf_report(job: GenerationJob) -> bytes:
         Paragraph(f"<b>SHA-256 Fingerprint:</b> {job.dataset_fingerprint or 'N/A'}", styles["Normal"]),
         Spacer(1, 6),
         Paragraph("2. Preprocessing Decisions", styles["Heading2"]),
-        Paragraph(f"<b>Decisions:</b> {job.preprocessing_decisions}", styles["Normal"]),
+        Paragraph(f"<b>Applied decisions:</b> {escape(str(job.preprocessing_decisions))}", styles["Normal"]),
+        Paragraph(
+            f"<b>Configuration snapshot:</b> {escape(json.dumps(job.preprocessing_config_snapshot or {}, sort_keys=True))}",
+            styles["Normal"],
+        ),
+        Paragraph(
+            f"<b>Privacy configuration snapshot:</b> {escape(json.dumps(job.privacy_config_snapshot or {}, sort_keys=True))}",
+            styles["Normal"],
+        ),
         Spacer(1, 6),
         Paragraph("3. Model Configuration & Generation Details", styles["Heading2"]),
         Paragraph(
@@ -52,6 +62,14 @@ def build_experiment_pdf_report(job: GenerationJob) -> bytes:
         section_dict = eval_data.get(key, {})
         if section_dict:
             elements.append(Paragraph(section_title, styles["Heading2"]))
+            disclosure_columns = section_dict.get("disclosure_protection_columns")
+            if disclosure_columns:
+                elements.append(
+                    Paragraph(
+                        f"<b>DisclosureProtection columns used:</b> {escape(json.dumps(disclosure_columns, sort_keys=True))}",
+                        styles["Normal"],
+                    )
+                )
             rows = [["Metric", "Value"]] + [
                 [str(k), str(v)]
                 for k, v in section_dict.items()

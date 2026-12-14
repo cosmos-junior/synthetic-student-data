@@ -1,5 +1,7 @@
 import type {
   DashboardSummary,
+  CategoryInconsistency,
+  CategoryStandardisation,
   DatasetPreview,
   EvaluationResult,
   GenerationJob,
@@ -10,6 +12,8 @@ import type {
   MLUtilityEvaluation,
   ModelEvaluationRecord,
   ModelType,
+  OutlierDetail,
+  OutlierTreatment,
   UserProfile,
   Workspace,
 } from "./types";
@@ -159,7 +163,10 @@ export function confirmDatasetMetadata(
   quasiIdentifierColumns: string[] = [],
   sensitiveAttributeColumns: string[] = [],
   outlierTreatments: OutlierTreatment[] = [],
-  categoryStandardisations: CategoryStandardisation[] = []
+  categoryStandardisations: CategoryStandardisation[] = [],
+  directIdentifierColumns: string[] = [],
+  metadataVersion?: number,
+  privacyExcludedColumns: string[] = []
 ): Promise<InstitutionalDataset> {
   return request<InstitutionalDataset>(`/datasets/${datasetId}/confirm-metadata/`, token, {
     method: "POST",
@@ -168,6 +175,9 @@ export function confirmDatasetMetadata(
       preprocessing_config: preprocessingConfig,
       quasi_identifier_columns: quasiIdentifierColumns,
       sensitive_attribute_columns: sensitiveAttributeColumns,
+      direct_identifier_columns: directIdentifierColumns,
+      privacy_excluded_columns: privacyExcludedColumns,
+      metadata_version: metadataVersion,
       outlier_treatments: outlierTreatments,
       category_standardisations: categoryStandardisations,
     }),

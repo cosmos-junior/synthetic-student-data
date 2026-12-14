@@ -1,10 +1,12 @@
 """REST API views with auth lifecycle, workspaces, uploads, profiling, Celery jobs, and reports."""
 
 import uuid
+import math
 import pandas as pd
 from django.conf import settings
 from django.db import transaction
 from django.http import FileResponse, HttpResponse
+from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.authtoken.models import Token
 from rest_framework.decorators import action
@@ -14,7 +16,12 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
-from src.synthetic_data.profiling import build_metadata_warnings, build_sdv_metadata, detect_category_inconsistencies
+from src.synthetic_data.profiling import (
+    build_metadata_warnings,
+    build_sdv_metadata,
+    compute_file_sha256,
+    detect_category_inconsistencies,
+)
 
 from .models import (
     AuditLog,
@@ -52,6 +59,38 @@ from .tasks import (
     run_ml_utility_task,
 )
 from src.synthetic_data.evaluate_models import recommend_ml_targets
+
+
+def _job_dataset_snapshots(dataset):
+    if dataset is None:
+        preprocessing = {"missing_strategy": "keep", "excluded_columns": ["student_id"]}
+        privacy = {
+            "direct_identifier_columns": ["student_id"],
+            "quasi_identifier_columns": ["age", "gender", "programme", "year_of_study"],
+            "sensitive_attribute_columns": ["grade", "academic_status"],
+            "excluded_columns": ["student_id"],
+            "privacy_excluded_columns": [],
+        }
+        return preprocessing, privacy, {}, 1, ""
+
+    preprocessing = dict(dataset.preprocessing_config or {})
+    direct_ids = list(dataset.direct_identifier_columns or [])
+    if not direct_ids:
+        direct_ids = [column for column, sdtype in dataset.column_overrides.items() if sdtype == "id"]
+    privacy = {
+        "direct_identifier_columns": direct_ids,
+        "quasi_identifier_columns": list(dataset.quasi_identifier_columns or []),
+        "sensitive_attribute_columns": list(dataset.sensitive_attribute_columns or []),
+        "excluded_columns": list(preprocessing.get("excluded_columns", [])),
+        "privacy_excluded_columns": list(preprocessing.get("privacy_excluded_columns", [])),
+    }
+    return (
+        preprocessing,
+        privacy,
+        dict(dataset.column_overrides or {}),
+        dataset.metadata_version,
+        dataset.file_sha256,
+    )
 
 
 class HealthCheckView(APIView):
@@ -298,24 +337,28 @@ class InstitutionalDatasetViewSet(viewsets.ModelViewSet):
         url_path="confirm-metadata",
         parser_classes=[JSONParser],
     )
+    @transaction.atomic
     def confirm_metadata(self, request, pk=None):
         dataset = self.get_object()
+        dataset = InstitutionalDataset.objects.select_for_update().get(pk=dataset.pk)
         serializer = MetadataConfirmSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
         overrides = serializer.validated_data["column_overrides"]
-        preprocessing_config = serializer.validated_data.get("preprocessing_config", {})
-        quasi_id_cols = serializer.validated_data.get("quasi_identifier_columns", [])
-        sensitive_cols = serializer.validated_data.get("sensitive_attribute_columns", [])
-        outlier_treatments = serializer.validated_data.get("outlier_treatments", [])
-        category_standardisations = serializer.validated_data.get("category_standardisations", [])
-
-        # Merge outlier and category operations into preprocessing_config
-        # so they travel with the dataset and are applied during generation
-        preprocessing_config["outlier_treatments"] = outlier_treatments
-        preprocessing_config["category_standardisations"] = category_standardisations
-
         file_path = settings.PROJECT_ROOT / dataset.file_path
+        if (
+            serializer.validated_data.get("metadata_version") is not None
+            and serializer.validated_data["metadata_version"] != dataset.metadata_version
+        ):
+            return Response(
+                {"metadata_version": "The dataset metadata version changed. Refresh and retry."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        if compute_file_sha256(file_path) != dataset.file_sha256:
+            return Response(
+                {"detail": "The uploaded dataset has changed since profiling. Re-upload it before saving."},
+                status=status.HTTP_409_CONFLICT,
+            )
         df = pd.read_csv(file_path)
 
         valid_sdtypes = {"numerical", "categorical", "ordinal", "datetime", "boolean", "id"}
@@ -332,7 +375,167 @@ class InstitutionalDatasetViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        id_cols = [c for c, t in overrides.items() if t == "id"]
+        if "direct_identifier_columns" in serializer.validated_data:
+            direct_id_cols = serializer.validated_data["direct_identifier_columns"]
+        else:
+            direct_id_cols = [
+                c for c, sdtype in overrides.items() if sdtype == "id"
+            ] or list(dataset.direct_identifier_columns or [])
+        if len(set(direct_id_cols)) != len(direct_id_cols):
+            return Response(
+                {"direct_identifier_columns": "Duplicate column selections are not allowed."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        quasi_id_cols = serializer.validated_data.get(
+            "quasi_identifier_columns", dataset.quasi_identifier_columns or []
+        )
+        sensitive_cols = serializer.validated_data.get(
+            "sensitive_attribute_columns", dataset.sensitive_attribute_columns or []
+        )
+        for field_name, values in (
+            ("direct_identifier_columns", direct_id_cols),
+            ("quasi_identifier_columns", quasi_id_cols),
+            ("sensitive_attribute_columns", sensitive_cols),
+        ):
+            invalid = sorted(set(values) - set(df.columns))
+            if invalid:
+                return Response(
+                    {field_name: f"Unknown columns: {invalid}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        override_ids = {column for column, sdtype in overrides.items() if sdtype == "id"}
+        if override_ids - set(direct_id_cols):
+            return Response(
+                {"direct_identifier_columns": "Columns classified as SDV identifiers must also be selected as direct identifiers."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        preprocessing_config = dict(dataset.preprocessing_config or {})
+        preprocessing_config.update(serializer.validated_data.get("preprocessing_config", {}))
+        if "outlier_treatments" in serializer.validated_data:
+            preprocessing_config["outlier_treatments"] = serializer.validated_data["outlier_treatments"]
+        if "category_standardisations" in serializer.validated_data:
+            preprocessing_config["category_standardisations"] = serializer.validated_data["category_standardisations"]
+        if "privacy_excluded_columns" in serializer.validated_data:
+            preprocessing_config["privacy_excluded_columns"] = serializer.validated_data["privacy_excluded_columns"]
+        excluded_cols = preprocessing_config.get("excluded_columns", [])
+        privacy_excluded_cols = preprocessing_config.get("privacy_excluded_columns", [])
+        if not isinstance(excluded_cols, list):
+            return Response(
+                {"preprocessing_config": "excluded_columns must be a list."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not isinstance(privacy_excluded_cols, list):
+            return Response(
+                {"privacy_excluded_columns": "privacy_excluded_columns must be a list."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        invalid_excluded = sorted(set(excluded_cols) - set(df.columns))
+        if invalid_excluded:
+            return Response(
+                {"excluded_columns": f"Unknown columns: {invalid_excluded}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        invalid_privacy_excluded = sorted(set(privacy_excluded_cols) - set(df.columns))
+        if invalid_privacy_excluded:
+            return Response(
+                {"privacy_excluded_columns": f"Unknown columns: {invalid_privacy_excluded}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if preprocessing_config.get("missing_strategy", "keep") not in {
+            "keep", "drop_rows", "impute_median_mode"
+        }:
+            return Response(
+                {"missing_strategy": "Unsupported missing-value strategy."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        role_sets = {
+            "direct_identifier_columns": set(direct_id_cols),
+            "quasi_identifier_columns": set(quasi_id_cols),
+            "sensitive_attribute_columns": set(sensitive_cols),
+            "excluded_columns": set(excluded_cols),
+            "privacy_excluded_columns": set(privacy_excluded_cols),
+        }
+        role_names = list(role_sets)
+        for index, role in enumerate(role_names):
+            for other in role_names[index + 1:]:
+                overlap = sorted(role_sets[role] & role_sets[other])
+                if overlap:
+                    return Response(
+                        {"privacy_configuration": f"Columns cannot overlap between {role} and {other}: {overlap}"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+        outlier_treatments = preprocessing_config.get("outlier_treatments", [])
+        for treatment in outlier_treatments:
+            col = treatment.get("column")
+            operation = treatment.get("operation", "retain")
+            if col not in df.columns:
+                return Response({"outlier_treatments": f"Unknown column: {col}"}, status=status.HTTP_400_BAD_REQUEST)
+            if not pd.api.types.is_numeric_dtype(df[col]):
+                return Response(
+                    {"outlier_treatments": f"Outlier treatment requires a numeric column: {col}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if operation not in {"retain", "remove_rows", "cap"}:
+                return Response(
+                    {"outlier_treatments": f"Unsupported operation for {col}: {operation}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            try:
+                lower = treatment.get("lower_bound")
+                upper = treatment.get("upper_bound")
+                if lower is not None and upper is not None and float(lower) >= float(upper):
+                    raise ValueError
+                if lower is not None and not math.isfinite(float(lower)):
+                    raise ValueError
+                if upper is not None and not math.isfinite(float(upper)):
+                    raise ValueError
+                if operation != "retain" and lower is None and upper is None:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return Response(
+                    {"outlier_treatments": f"Invalid boundaries for {col}."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        category_rules = preprocessing_config.get("category_standardisations", [])
+        for rule in category_rules:
+            col = rule.get("column")
+            mapping = rule.get("mapping")
+            if col not in df.columns or not isinstance(mapping, dict) or not mapping:
+                return Response(
+                    {"category_standardisations": "Each rule needs an existing column and non-empty mapping."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if any(not isinstance(value, str) or not value.strip() for value in mapping.values()):
+                return Response(
+                    {"category_standardisations": "Standardised values must be non-empty strings."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not set(mapping).issubset(set(df[col].dropna().astype(str))):
+                return Response(
+                    {"category_standardisations": f"Mapping contains values not present in {col}."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        for col in direct_id_cols:
+            overrides[col] = "id"
+        if "direct_identifier_columns" in serializer.validated_data:
+            prior_ids = set(dataset.direct_identifier_columns or [])
+            for col in prior_ids - set(direct_id_cols):
+                if overrides.get(col) == "id":
+                    profile_col = next(
+                        (item for item in dataset.profile_json.get("columns", []) if item["name"] == col),
+                        {},
+                    )
+                    overrides[col] = profile_col.get("detected_sdtype", "categorical")
+                    if overrides[col] == "id":
+                        overrides[col] = "categorical"
+
+        id_cols = list(dict.fromkeys(direct_id_cols + [c for c, t in overrides.items() if t == "id"]))
         model_df = df.drop(columns=id_cols, errors="ignore")
         if model_df.empty or len(model_df.columns) == 0:
             return Response(
@@ -349,16 +552,28 @@ class InstitutionalDatasetViewSet(viewsets.ModelViewSet):
         dataset.preprocessing_config = preprocessing_config
         dataset.quasi_identifier_columns = quasi_id_cols
         dataset.sensitive_attribute_columns = sensitive_cols
+        dataset.direct_identifier_columns = direct_id_cols
         dataset.metadata_json = metadata.to_dict()
         dataset.metadata_version = dataset.metadata_version + 1
         dataset.metadata_confirmed = True
         dataset.validation_warnings = build_metadata_warnings(dataset.profile_json, overrides)
+        history = list(dataset.preprocessing_history or [])
+        history.append(
+            {
+                "metadata_version": dataset.metadata_version,
+                "saved_at": timezone.now().isoformat(),
+                "config": preprocessing_config,
+            }
+        )
+        dataset.preprocessing_history = history
         dataset.save(
             update_fields=[
                 "column_overrides",
                 "preprocessing_config",
+                "preprocessing_history",
                 "quasi_identifier_columns",
                 "sensitive_attribute_columns",
+                "direct_identifier_columns",
                 "metadata_json",
                 "metadata_version",
                 "metadata_confirmed",
@@ -403,7 +618,26 @@ class GenerationJobViewSet(viewsets.ModelViewSet):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         with transaction.atomic():
-            job = serializer.save(created_by=request.user, status=GenerationJob.Status.QUEUED)
+            dataset = serializer.validated_data.get("dataset")
+            if dataset:
+                dataset = InstitutionalDataset.objects.select_for_update().get(pk=dataset.pk)
+                expected_version = serializer.validated_data.get("metadata_version")
+                if expected_version is not None and expected_version != dataset.metadata_version:
+                    return Response(
+                        {"metadata_version": "The dataset metadata version changed. Refresh and retry."},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+            preprocessing, privacy, overrides, version, fingerprint = _job_dataset_snapshots(dataset)
+            job = serializer.save(
+                dataset=dataset,
+                created_by=request.user,
+                status=GenerationJob.Status.QUEUED,
+                preprocessing_config_snapshot=preprocessing,
+                privacy_config_snapshot=privacy,
+                column_overrides_snapshot=overrides,
+                metadata_version=version,
+                dataset_fingerprint=fingerprint,
+            )
             log_audit_event(
                 request.user,
                 "start_experiment",
@@ -433,7 +667,26 @@ class GenerationJobViewSet(viewsets.ModelViewSet):
                 payload = {**request.data, "model_type": mtype}
                 serializer = GenerationJobCreateSerializer(data=payload, context={"request": request})
                 serializer.is_valid(raise_exception=True)
-                job = serializer.save(created_by=request.user, status=GenerationJob.Status.QUEUED)
+                dataset = serializer.validated_data.get("dataset")
+                if dataset:
+                    dataset = InstitutionalDataset.objects.select_for_update().get(pk=dataset.pk)
+                    expected_version = serializer.validated_data.get("metadata_version")
+                    if expected_version is not None and expected_version != dataset.metadata_version:
+                        return Response(
+                            {"metadata_version": "The dataset metadata version changed. Refresh and retry."},
+                            status=status.HTTP_409_CONFLICT,
+                        )
+                preprocessing, privacy, overrides, version, fingerprint = _job_dataset_snapshots(dataset)
+                job = serializer.save(
+                    dataset=dataset,
+                    created_by=request.user,
+                    status=GenerationJob.Status.QUEUED,
+                    preprocessing_config_snapshot=preprocessing,
+                    privacy_config_snapshot=privacy,
+                    column_overrides_snapshot=overrides,
+                    metadata_version=version,
+                    dataset_fingerprint=fingerprint,
+                )
                 created_jobs.append(job)
                 if not settings.CELERY_TASK_ALWAYS_EAGER:
                     self._dispatch_job(job)
@@ -458,6 +711,12 @@ class GenerationJobViewSet(viewsets.ModelViewSet):
                 batch_size=source_job.batch_size,
                 random_seed=source_job.random_seed,
                 model_config=source_job.model_config,
+                preprocessing_config_snapshot=source_job.preprocessing_config_snapshot,
+                privacy_config_snapshot=source_job.privacy_config_snapshot,
+                column_overrides_snapshot=source_job.column_overrides_snapshot,
+                preprocessing_decisions=source_job.preprocessing_decisions,
+                dataset_fingerprint=source_job.dataset_fingerprint,
+                metadata_version=source_job.metadata_version,
                 status=GenerationJob.Status.QUEUED,
                 created_by=request.user,
             )

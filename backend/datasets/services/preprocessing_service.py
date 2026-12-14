@@ -98,6 +98,11 @@ def apply_preprocessing(df: pd.DataFrame, preprocessing_config: dict) -> tuple[p
                 "rows_affected": affected,
             })
         elif operation == "cap":
+            if any(
+                bound is not None and not float(bound).is_integer()
+                for bound in (lower, upper)
+            ):
+                work_df[col] = work_df[col].astype(float)
             if lower is not None:
                 work_df.loc[work_df[col] < float(lower), col] = float(lower)
             if upper is not None:
@@ -126,7 +131,8 @@ def apply_preprocessing_train_test(
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Fit imputation parameters strictly on train_df and apply them to both.
 
-    Outlier caps are fitted on train_df boundaries only.
+    Configured outlier caps apply to both splits; remove_rows only removes from
+    train_df so the independent holdout remains intact.
     Category standardisations use the same mapping on both splits.
     """
     tr = train_df.copy()
@@ -174,15 +180,28 @@ def apply_preprocessing_train_test(
         upper = treatment.get("upper_bound")
         if not col or operation == "retain":
             continue
+        if operation == "remove_rows":
+            if col in tr.columns and pd.api.types.is_numeric_dtype(tr[col]):
+                row_mask = pd.Series(False, index=tr.index)
+                if lower is not None:
+                    row_mask |= tr[col] < float(lower)
+                if upper is not None:
+                    row_mask |= tr[col] > float(upper)
+                tr = tr.loc[~row_mask].reset_index(drop=True)
+            continue
         for frame in [tr, te]:
             if col not in frame.columns or not pd.api.types.is_numeric_dtype(frame[col]):
                 continue
             if operation == "cap":
+                if any(
+                    bound is not None and not float(bound).is_integer()
+                    for bound in (lower, upper)
+                ):
+                    frame[col] = frame[col].astype(float)
                 if lower is not None:
                     frame.loc[frame[col] < float(lower), col] = float(lower)
                 if upper is not None:
                     frame.loc[frame[col] > float(upper), col] = float(upper)
-            # remove_rows on test split is intentionally skipped to preserve test integrity
 
     return tr, te
 

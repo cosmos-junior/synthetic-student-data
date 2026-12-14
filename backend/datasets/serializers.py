@@ -152,11 +152,13 @@ class InstitutionalDatasetSerializer(serializers.ModelSerializer):
             "metadata_json",
             "column_overrides",
             "preprocessing_config",
+            "preprocessing_history",
             "metadata_version",
             "metadata_confirmed",
             "validation_warnings",
             "quasi_identifier_columns",
             "sensitive_attribute_columns",
+            "direct_identifier_columns",
             "owner_username",
             "created_at",
             "updated_at",
@@ -166,18 +168,25 @@ class InstitutionalDatasetSerializer(serializers.ModelSerializer):
 
 class MetadataConfirmSerializer(serializers.Serializer):
     column_overrides = serializers.DictField(child=serializers.CharField())
-    preprocessing_config = serializers.DictField(required=False, default=dict)
+    preprocessing_config = serializers.DictField(required=False)
     quasi_identifier_columns = serializers.ListField(
-        child=serializers.CharField(), required=False, default=list
+        child=serializers.CharField(), required=False
     )
     sensitive_attribute_columns = serializers.ListField(
-        child=serializers.CharField(), required=False, default=list
+        child=serializers.CharField(), required=False
     )
+    direct_identifier_columns = serializers.ListField(
+        child=serializers.CharField(), required=False
+    )
+    privacy_excluded_columns = serializers.ListField(
+        child=serializers.CharField(), required=False
+    )
+    metadata_version = serializers.IntegerField(required=False, min_value=1)
     outlier_treatments = serializers.ListField(
-        child=serializers.DictField(), required=False, default=list
+        child=serializers.DictField(), required=False
     )
     category_standardisations = serializers.ListField(
-        child=serializers.DictField(), required=False, default=list
+        child=serializers.DictField(), required=False
     )
 
 
@@ -196,6 +205,7 @@ class GenerationJobCreateSerializer(serializers.ModelSerializer):
     )
     random_seed = serializers.IntegerField(required=False, default=42)
     model_config = serializers.JSONField(required=False, default=dict)
+    metadata_version = serializers.IntegerField(required=False, min_value=1)
 
     class Meta:
         model = GenerationJob
@@ -208,6 +218,7 @@ class GenerationJobCreateSerializer(serializers.ModelSerializer):
             "batch_size",
             "random_seed",
             "model_config",
+            "metadata_version",
         ]
 
     def validate_num_rows(self, value: int) -> int:
@@ -225,6 +236,10 @@ class GenerationJobCreateSerializer(serializers.ModelSerializer):
         dataset = attrs.get("dataset")
         if dataset and request and not request.user.is_staff and dataset.owner != request.user:
             raise serializers.ValidationError({"dataset": "You do not have access to this dataset."})
+        if dataset and attrs.get("metadata_version") not in (None, dataset.metadata_version):
+            raise serializers.ValidationError(
+                {"metadata_version": "The dataset metadata version changed. Refresh and retry."}
+            )
         workspace = attrs.get("workspace")
         if workspace and request and not request.user.is_staff and workspace.owner != request.user:
             raise serializers.ValidationError({"workspace": "You do not have access to this workspace."})
@@ -259,6 +274,9 @@ class GenerationJobSerializer(serializers.ModelSerializer):
             "dataset_fingerprint",
             "metadata_version",
             "preprocessing_decisions",
+            "preprocessing_config_snapshot",
+            "privacy_config_snapshot",
+            "column_overrides_snapshot",
             "model_type",
             "model_type_display",
             "num_rows",

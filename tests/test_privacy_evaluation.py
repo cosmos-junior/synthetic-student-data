@@ -70,6 +70,10 @@ def test_generic_retail_dataset_no_disclosure_when_columns_not_provided():
     )
     assert result["disclosure_protection"] is None
     assert result["disclosure_applicable"] is False
+    assert result["disclosure_protection_columns"] == {
+        "quasi_identifiers": [],
+        "sensitive_attributes": [],
+    }
     assert "Configure" in result["disclosure_note"] or "not evaluated" in result["disclosure_note"]
     assert result["is_formal_differential_privacy"] is False
 
@@ -93,6 +97,10 @@ def test_generic_retail_dataset_disclosure_when_columns_provided():
     assert isinstance(result["disclosure_protection"], float)
     assert result["quasi_identifiers_used"] == ["age", "region"]
     assert result["sensitive_columns_used"] == ["spend"]
+    assert result["disclosure_protection_columns"] == {
+        "quasi_identifiers": ["age", "region"],
+        "sensitive_attributes": ["spend"],
+    }
 
 
 def test_generic_dataset_with_no_sensitive_columns_skips_disclosure():

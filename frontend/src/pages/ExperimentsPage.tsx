@@ -165,7 +165,26 @@ export function ExperimentsPage({ token }: { token: string }) {
                 <div>DCR Protection: {String(j.evaluation_json?.privacy?.dcr_baseline_protection ?? "—")}</div>
                 <div>Privacy Label: {String(j.evaluation_json?.privacy?.privacy_risk_label ?? "—")}</div>
                 <div>Formal DP: {(j.evaluation_json?.privacy as Record<string, unknown> | undefined)?.is_formal_differential_privacy === false ? "No (empirical only)" : "—"}</div>
+                <div>
+                  DisclosureProtection columns:{" "}
+                  {JSON.stringify(j.evaluation_json?.privacy?.disclosure_protection_columns ?? { quasi_identifiers: [], sensitive_attributes: [] })}
+                </div>
                 <div className="text-slate-400">Fidelity eval: {j.fidelity_eval_version || "N/A"} · Privacy eval: {j.privacy_eval_version || "N/A"}</div>
+                <details className="pt-2">
+                  <summary className="cursor-pointer font-semibold text-slate-700">Saved configuration snapshot</summary>
+                  <pre className="mt-2 overflow-x-auto whitespace-pre-wrap rounded bg-slate-50 p-2 text-[10px]">
+                    {JSON.stringify(
+                      {
+                        privacy: j.privacy_config_snapshot ?? {},
+                        preprocessing: j.preprocessing_config_snapshot ?? {},
+                        column_overrides: j.column_overrides_snapshot ?? {},
+                        applied_preprocessing: j.preprocessing_decisions ?? {},
+                      },
+                      null,
+                      2
+                    )}
+                  </pre>
+                </details>
               </div>
             ))}
           </div>

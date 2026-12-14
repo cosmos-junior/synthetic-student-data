@@ -94,7 +94,7 @@ export function PrivacyPage({ token }: { token: string }) {
           <code>DisclosureProtection</code> indicate lower observed proximity. For MIA, ROC-AUC near{" "}
           <code>0.50</code> and Attack Advantage near <code>0.00</code> indicate no better than random guessing.{" "}
           <strong>DisclosureProtection</strong> is only computed when quasi-identifiers and sensitive columns are
-          configured for the dataset in Dataset Explorer — it displays N/A otherwise.
+          configured for the dataset in Dataset Explorer — it displays Unavailable otherwise.
         </div>
       </div>
 
@@ -167,7 +167,13 @@ export function PrivacyPage({ token }: { token: string }) {
                   const p = j.evaluation_json.privacy ?? {};
                   const label = String(p.privacy_risk_label ?? "Unavailable");
                   const miaStatus = String(p.mia_status ?? "insufficient_sample");
-                  const disclosureApplicable = (p as Record<string, unknown>).disclosure_applicable !== false;
+                  const privacyMetrics = p as Record<string, unknown>;
+                  const disclosureColumns = privacyMetrics.disclosure_protection_columns as
+                    | { quasi_identifiers?: string[]; sensitive_attributes?: string[] }
+                    | undefined;
+                  const disclosureApplicable =
+                    privacyMetrics.disclosure_applicable === true ||
+                    (privacyMetrics.disclosure_applicable === undefined && p.disclosure_protection != null);
                   return (
                     <tr key={j.id}>
                       <td className="px-4 py-3 font-semibold text-slate-900">
@@ -192,9 +198,15 @@ export function PrivacyPage({ token }: { token: string }) {
                               title={String(p.disclosure_note ?? "Configure quasi-identifiers and sensitive columns in Dataset Explorer.")}
                               className="text-slate-400 cursor-help underline decoration-dotted"
                             >
-                              N/A
+                              Unavailable
                             </span>
                           )}
+                        {disclosureApplicable && disclosureColumns && (
+                          <div className="mt-1 max-w-48 text-[10px] text-slate-500">
+                            QI: {disclosureColumns.quasi_identifiers?.join(", ") || "—"}; sensitive:{" "}
+                            {disclosureColumns.sensitive_attributes?.join(", ") || "—"}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3">
                         {formatMetric(p.dcr_mean, 3)} / {formatMetric(p.dcr_min, 3)}{" "}
@@ -204,7 +216,7 @@ export function PrivacyPage({ token }: { token: string }) {
                       <td className="px-4 py-3">
                         {miaStatus === "completed"
                           ? `${formatMetric(p.mia_roc_auc)} / ${formatMetric(p.mia_attack_advantage)}`
-                          : "N/A"}
+                          : "Insufficient sample"}
                       </td>
                       <td className="px-4 py-3 text-slate-600">
                         {miaStatus === "completed"
@@ -235,7 +247,7 @@ export function PrivacyPage({ token }: { token: string }) {
             <strong>Metric Definitions:</strong> <strong>NewRowSynthesis</strong> — share of synthetic rows not
             exactly matching any member record (1.0 = no exact match). <strong>DCRBaselineProtection</strong> —
             compares nearest-neighbour distances against a random baseline (higher = more protected).{" "}
-            <strong>DisclosureProtection</strong> — attribute inference risk from quasi-identifiers; displays N/A
+            <strong>DisclosureProtection</strong> — attribute inference risk from quasi-identifiers; displays Unavailable
             when quasi-identifiers and sensitive columns have not been configured for this dataset.
           </div>
           <div>

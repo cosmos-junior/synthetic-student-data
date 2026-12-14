@@ -148,6 +148,8 @@ def profile_dataframe(df: pd.DataFrame) -> dict[str, Any]:
     invalid_numeric_cols: list[str] = []
     identifier_candidates: list[str] = []
     sensitive_candidates: list[str] = []
+    quasi_identifier_candidates: list[dict[str, str]] = []
+    privacy_suggestion_reasons: dict[str, dict[str, str]] = {}
 
     column_profiles: list[dict[str, Any]] = []
 
@@ -203,6 +205,22 @@ def profile_dataframe(df: pd.DataFrame) -> dict[str, Any]:
         is_sensitive = bool(SENSITIVE_NAME_PATTERNS.search(str(col)))
         if is_sensitive:
             sensitive_candidates.append(col)
+
+        privacy_reasons: dict[str, str] = {}
+        if is_identifier:
+            privacy_reasons["direct_identifier"] = "Column name or values match the identifier profiling rule."
+        if is_sensitive:
+            privacy_reasons["sensitive_attribute"] = "Column name matches a broad sensitive-term rule."
+        quasi_max_unique = max(10, int(row_count * 0.5))
+        if not is_sensitive and 2 <= unique_count <= quasi_max_unique:
+            reason = (
+                f"Moderate cardinality ({unique_count} distinct values in {row_count} rows) "
+                "may narrow record combinations."
+            )
+            quasi_identifier_candidates.append({"column": str(col), "reason": reason})
+            privacy_reasons["quasi_identifier"] = reason
+        if privacy_reasons:
+            privacy_suggestion_reasons[str(col)] = privacy_reasons
 
         rare_category_count = 0
         if detected_type == "categorical" and row_count > 0:
@@ -289,6 +307,8 @@ def profile_dataframe(df: pd.DataFrame) -> dict[str, Any]:
         "invalid_numeric_columns": invalid_numeric_cols,
         "identifier_candidates": identifier_candidates,
         "sensitive_candidates": sensitive_candidates,
+        "quasi_identifier_candidates": quasi_identifier_candidates,
+        "privacy_suggestion_reasons": privacy_suggestion_reasons,
         "columns": column_profiles,
         "correlation_matrix": corr_matrix,
         "suitability": {
@@ -305,8 +325,8 @@ def detect_category_inconsistencies(
 ) -> list[dict[str, Any]]:
     """Detect potentially inconsistent categorical labels within each column.
 
-    Groups values that differ only by case, leading/trailing whitespace, or
-    common punctuation normalisation.  Returns candidate groups for user review.
+    Groups values that differ only by case or whitespace. Returns candidate groups
+    for user review; punctuation and wording are preserved to avoid semantic merges.
 
     Never automatically merges categories — only reports candidates.
     """
@@ -326,10 +346,10 @@ def detect_category_inconsistencies(
             continue
 
         value_counts = series.value_counts().to_dict()
-        # Normalisation key: lowercase + strip whitespace
+        # Only normalise casing and whitespace; punctuation/wording may be meaningful.
         norm_map: dict[str, list[str]] = {}
         for val in value_counts:
-            key = val.strip().lower()
+            key = " ".join(val.split()).casefold()
             norm_map.setdefault(key, []).append(val)
 
         for norm_key, variants in norm_map.items():
