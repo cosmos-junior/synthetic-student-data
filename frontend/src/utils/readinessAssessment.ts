@@ -164,11 +164,23 @@ export function assessDatasetReadiness(
   score = Math.max(0, Math.min(100, Math.round(score)));
 
   const level: ReadinessLevel =
-    score >= 80 && modelingColumns.length > 0
-      ? "ready"
-      : score >= 50 && modelingColumns.length > 0
+    rows < 10 || modelingColumns.length === 0
+      ? "not_ready"
+      : issues.some((issue) => issue.severity === "critical")
         ? "caution"
-        : "not_ready";
+        : score >= 80
+          ? "ready"
+          : score >= 50
+            ? "caution"
+            : "not_ready";
+
+  if (rows < 10) {
+    recommendations.push("Provide at least 10 records before attempting generation.");
+  } else if (rows < 50) {
+    recommendations.push("Consider collecting more records. CTGAN and TVAE may underfit.");
+  } else if (rows < 500) {
+    recommendations.push("Compare results carefully, especially for deep-learning models.");
+  }
 
   if (profile.missing_pct > 5) {
     recommendations.push("Review missing-value treatment.");
@@ -190,6 +202,10 @@ export function assessDatasetReadiness(
     recommendations.push("Review privacy configuration.");
   }
 
+  if (profile.sensitive_candidates?.length) {
+    recommendations.push("Review sensitive attribute selections before evaluating privacy risk.");
+  }
+
   if (recommendations.length === 0) {
     recommendations.push("No major structural preprocessing concerns were detected.");
   }
@@ -202,7 +218,12 @@ export function assessDatasetReadiness(
         rows >= 10 && modelingColumns.length > 0
           ? "recommended"
           : "not_recommended",
-      reason: "A statistical baseline suitable for a broad range of tabular datasets.",
+      reason:
+        modelingColumns.length === 0
+          ? "No usable modelling columns were identified for this dataset."
+          : rows < 10
+            ? "Fewer than 10 records are available, below this assessment's minimum size heuristic."
+            : "A statistical baseline that this assessment considers for datasets with at least 10 records and usable columns.",
     },
     {
       model: "ctgan",
@@ -213,7 +234,14 @@ export function assessDatasetReadiness(
           : rows >= 50 && modelingColumns.length > 0
             ? "caution"
             : "not_recommended",
-      reason: "Deep-learning model that may require more records and careful tuning.",
+      reason:
+        modelingColumns.length === 0
+          ? "No usable modelling columns were identified for this dataset."
+          : rows < 50
+            ? "Fewer than 50 records are available; this deep-learning model may underfit at this size."
+            : rows < 500
+              ? "With 50–499 records, this model may be worth comparing but could need more data and careful tuning."
+              : "With at least 500 records, this assessment considers CTGAN a candidate; performance still depends on tuning and data structure.",
     },
     {
       model: "tvae",
@@ -224,7 +252,14 @@ export function assessDatasetReadiness(
           : rows >= 50 && modelingColumns.length > 0
             ? "caution"
             : "not_recommended",
-      reason: "Variational autoencoder whose performance depends on dataset size and structure.",
+      reason:
+        modelingColumns.length === 0
+          ? "No usable modelling columns were identified for this dataset."
+          : rows < 50
+            ? "Fewer than 50 records are available; this deep-learning model may underfit at this size."
+            : rows < 500
+              ? "With 50–499 records, this model may be worth comparing but could need more data and careful tuning."
+              : "With at least 500 records, this assessment considers TVAE a candidate; performance still depends on tuning and data structure.",
     },
   ];
 

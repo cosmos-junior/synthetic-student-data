@@ -10,9 +10,79 @@ import {
   listDatasets,
   previewDataset,
 } from "../api";
-import type { CategoryStandardisation, OutlierTreatment } from "../types";
+import { ReadinessAssessmentCard } from "../components/datasets/ReadinessAssessmentCard";
+import type { CategoryStandardisation, DatasetProfile, OutlierTreatment } from "../types";
 
 const SDTYPE_OPTIONS = ["numerical", "categorical", "ordinal", "datetime", "boolean", "id"];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isDatasetProfile(profile: unknown): profile is DatasetProfile {
+  if (!isRecord(profile)) return false;
+
+  const numericFields = [
+    "row_count",
+    "column_count",
+    "duplicate_rows",
+    "missing_count",
+    "missing_pct",
+  ];
+  if (!numericFields.every((field) => Number.isFinite(profile[field]))) return false;
+
+  const stringArrayFields = [
+    "numerical_columns",
+    "categorical_columns",
+    "boolean_columns",
+    "datetime_columns",
+    "identifier_candidates",
+    "sensitive_candidates",
+  ];
+  if (
+    !stringArrayFields.every(
+      (field) =>
+        Array.isArray(profile[field]) &&
+        profile[field].every((value) => typeof value === "string")
+    )
+  ) {
+    return false;
+  }
+
+  if (
+    !Array.isArray(profile.columns) ||
+    !profile.columns.every(
+      (column) =>
+        isRecord(column) &&
+        typeof column.name === "string" &&
+        typeof column.detected_sdtype === "string" &&
+        typeof column.pandas_dtype === "string" &&
+        Number.isFinite(column.missing_count) &&
+        Number.isFinite(column.missing_pct) &&
+        Number.isFinite(column.unique_count) &&
+        typeof column.is_identifier === "boolean" &&
+        typeof column.is_sensitive === "boolean"
+    )
+  ) {
+    return false;
+  }
+
+  if (!isRecord(profile.correlation_matrix)) return false;
+  if (
+    profile.quasi_identifier_candidates !== undefined &&
+    (!Array.isArray(profile.quasi_identifier_candidates) ||
+      !profile.quasi_identifier_candidates.every(
+        (candidate) =>
+          isRecord(candidate) &&
+          typeof candidate.column === "string" &&
+          typeof candidate.reason === "string"
+      ))
+  ) {
+    return false;
+  }
+
+  return true;
+}
 
 export function DatasetExplorerPage({ token }: { token: string }) {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -36,12 +106,19 @@ export function DatasetExplorerPage({ token }: { token: string }) {
   const [confirmErr, setConfirmErr] = useState<string | null>(null);
   const queryClient = useQueryClient();
 
-  const { data: datasets = [] } = useQuery({
+  const {
+    data: datasets = [],
+    isLoading: datasetsLoading,
+    isError: datasetsError,
+  } = useQuery({
     queryKey: ["datasets", ""],
     queryFn: () => listDatasets(token),
   });
 
   const activeDataset = datasets.find((d) => d.id === selectedId) ?? datasets[0] ?? null;
+  const profileAvailable = Boolean(
+    activeDataset && isDatasetProfile(activeDataset.profile_json)
+  );
 
   useEffect(() => {
     if (activeDataset) {
@@ -73,13 +150,13 @@ export function DatasetExplorerPage({ token }: { token: string }) {
   const { data: outlierData } = useQuery({
     queryKey: ["dataset-outliers", activeDataset?.id],
     queryFn: () => fetchOutlierDetails(token, activeDataset!.id),
-    enabled: Boolean(activeDataset),
+    enabled: profileAvailable,
   });
 
   const { data: categoryData } = useQuery({
     queryKey: ["dataset-category-inconsistencies", activeDataset?.id],
     queryFn: () => fetchCategoryInconsistencies(token, activeDataset!.id),
-    enabled: Boolean(activeDataset),
+    enabled: profileAvailable,
   });
 
   useEffect(() => {
@@ -114,7 +191,7 @@ export function DatasetExplorerPage({ token }: { token: string }) {
         sortBy,
         sortDir,
       }),
-    enabled: Boolean(activeDataset),
+    enabled: profileAvailable,
   });
 
   const confirmMutation = useMutation({
@@ -187,10 +264,69 @@ export function DatasetExplorerPage({ token }: { token: string }) {
     },
   });
 
+  if (datasetsLoading && datasets.length === 0) {
+    return (
+      <div className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-600">
+        Loading datasets...
+      </div>
+    );
+  }
+
+  if (datasetsError && datasets.length === 0) {
+    return (
+      <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-6 text-sm text-rose-800">
+        Dataset profiles could not be loaded. Please try again later.
+      </div>
+    );
+  }
+
   if (!activeDataset) {
     return (
       <div className="bg-white rounded-xl border border-slate-200 p-6 text-sm text-slate-600">
         No uploaded datasets found. Upload a CSV dataset first to explore records, profiles, and metadata.
+      </div>
+    );
+  }
+
+  const datasetHeader = (
+    <div className="flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <h1 className="text-2xl font-bold text-slate-900">Dataset Explorer</h1>
+        <p className="text-sm text-slate-500">
+          Review metadata, privacy roles, and user-controlled preprocessing for this dataset version.
+        </p>
+      </div>
+      <select
+        value={activeDataset.id}
+        onChange={(e) => {
+          setSearchParams({ dataset: e.target.value });
+          setPage(1);
+          setConfirmMsg(null);
+          setConfirmErr(null);
+        }}
+        className="px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
+      >
+        {datasets.map((d) => (
+          <option key={d.id} value={d.id}>
+            {d.name} ({d.row_count} rows)
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+
+  if (!isDatasetProfile(activeDataset.profile_json)) {
+    return (
+      <div className="space-y-6">
+        {datasetHeader}
+        <div
+          role="status"
+          className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900"
+        >
+          Profiling information is missing or incomplete for this dataset. The
+          readiness assessment and profile-based exploration are unavailable.
+          Re-upload or re-profile the dataset to restore these details.
+        </div>
       </div>
     );
   }
@@ -279,30 +415,7 @@ export function DatasetExplorerPage({ token }: { token: string }) {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-900">Dataset Explorer</h1>
-          <p className="text-sm text-slate-500">
-            Review metadata, privacy roles, and user-controlled preprocessing for this dataset version.
-          </p>
-        </div>
-        <select
-          value={activeDataset.id}
-          onChange={(e) => {
-            setSearchParams({ dataset: e.target.value });
-            setPage(1);
-            setConfirmMsg(null);
-            setConfirmErr(null);
-          }}
-          className="px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
-        >
-          {datasets.map((d) => (
-            <option key={d.id} value={d.id}>
-              {d.name} ({d.row_count} rows)
-            </option>
-          ))}
-        </select>
-      </div>
+      {datasetHeader}
 
       {activeDataset.validation_warnings.length > 0 && (
         <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 flex items-start gap-3 text-xs text-amber-900">
@@ -335,6 +448,8 @@ export function DatasetExplorerPage({ token }: { token: string }) {
           </div>
         </div>
       </div>
+
+      <ReadinessAssessmentCard key={activeDataset.id} profile={profile} />
 
       <section className="bg-white rounded-xl border border-slate-200 p-5">
         <h2 className="text-base font-semibold text-slate-900 mb-3">Data Quality: Missing % &amp; Outlier Counts</h2>

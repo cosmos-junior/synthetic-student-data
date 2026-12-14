@@ -120,6 +120,56 @@ describe("Dataset Explorer review workflows", () => {
     api.confirmDatasetMetadata.mockResolvedValue(dataset);
   });
 
+  it("shows a readiness assessment for the selected dataset profile", async () => {
+    renderExplorer();
+
+    expect(await screen.findByText("Synthetic Data Readiness")).toBeInTheDocument();
+    expect(screen.getByText("Generation model guidance")).toBeInTheDocument();
+    expect(api.listDatasets).toHaveBeenCalledTimes(1);
+  });
+
+  it("updates the readiness assessment when another dataset is selected", async () => {
+    api.listDatasets.mockResolvedValue([
+      dataset,
+      {
+        ...dataset,
+        id: "dataset-2",
+        name: "Second sample",
+        profile_json: { ...dataset.profile_json, row_count: 100 },
+      },
+    ]);
+
+    renderExplorer();
+    await screen.findByText("Synthetic Data Readiness");
+
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "50");
+    fireEvent.change(screen.getAllByRole("combobox")[0], {
+      target: { value: "dataset-2" },
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole("progressbar")).toHaveAttribute(
+        "aria-valuenow",
+        "90"
+      )
+    );
+  });
+
+  it("gracefully reports missing profiling data without requesting profile-dependent data", async () => {
+    api.listDatasets.mockResolvedValue([
+      { ...dataset, profile_json: {} as InstitutionalDataset["profile_json"] },
+    ]);
+
+    renderExplorer();
+
+    expect(
+      await screen.findByText(/Profiling information is missing or incomplete/)
+    ).toBeInTheDocument();
+    expect(api.previewDataset).not.toHaveBeenCalled();
+    expect(api.fetchOutlierDetails).not.toHaveBeenCalled();
+    expect(api.fetchCategoryInconsistencies).not.toHaveBeenCalled();
+  });
+
   it("saves accepted category mapping, chosen outlier treatment, and privacy exclusions", async () => {
     renderExplorer();
     await screen.findByText(/Representative values: 1000/);
