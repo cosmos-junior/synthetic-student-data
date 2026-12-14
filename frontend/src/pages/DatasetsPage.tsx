@@ -3,12 +3,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { CheckCircle, Search, Trash2, Upload } from "lucide-react";
 import { deleteDataset, listDatasets } from "../api";
+import { ErrorMessage } from "../components/common/ErrorMessage";
 
 export function DatasetsPage({ token }: { token: string }) {
   const [search, setSearch] = useState("");
   const queryClient = useQueryClient();
 
-  const { data: datasets = [], isLoading, error } = useQuery({
+  const { data: datasets = [], isLoading, error, refetch, isFetching } = useQuery({
     queryKey: ["datasets", search],
     queryFn: () => listDatasets(token, search),
   });
@@ -51,9 +52,12 @@ export function DatasetsPage({ token }: { token: string }) {
       </div>
 
       {error && (
-        <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">
-          {error instanceof Error ? error.message : "Failed to load datasets."}
-        </div>
+        <ErrorMessage
+          title="Unable to load datasets"
+          message={error instanceof Error ? error.message : "We could not retrieve your datasets."}
+          onRetry={() => void refetch()}
+          isRetrying={isFetching}
+        />
       )}
 
       <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">

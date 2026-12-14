@@ -21,6 +21,81 @@ import type {
 export const API_BASE =
   import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8000/api";
 
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+    public readonly code?: string
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+function extractValidationMessage(payload: unknown): string | null {
+  if (!payload || typeof payload !== "object") return null;
+  const data = payload as Record<string, unknown>;
+
+  if (typeof data.detail === "string") return data.detail;
+  if (typeof data.message === "string") return data.message;
+  if (Array.isArray(data.non_field_errors)) {
+    return data.non_field_errors.filter((v) => typeof v === "string").join(" ");
+  }
+
+  const messages: string[] = [];
+  for (const [field, value] of Object.entries(data)) {
+    if (field === "detail" || field === "message") continue;
+    const entries = Array.isArray(value) ? value : [value];
+    for (const entry of entries) {
+      if (typeof entry === "string") {
+        messages.push(field === "non_field_errors" ? entry : `${field.replace(/_/g, " ")}: ${entry}`);
+      }
+    }
+  }
+  return messages.length ? messages.join(" ") : null;
+}
+
+function safeStatusMessage(status: number): string {
+  switch (status) {
+    case 400: return "Some of the information provided is invalid. Review the fields and try again.";
+    case 401: return "Your session may have expired. Please sign in again.";
+    case 403: return "You do not have permission to perform this action.";
+    case 404: return "The requested resource could not be found.";
+    case 408: return "The request took too long. Please try again.";
+    case 413: return "The uploaded file is too large. Choose a smaller file and try again.";
+    case 415: return "This file format is not supported.";
+    case 422: return "The submitted information could not be processed. Please review it and try again.";
+    case 429: return "Too many requests. Please wait a moment and try again.";
+    case 500:
+    case 502:
+    case 503:
+    case 504: return "Something went wrong on our server. Please try again later.";
+    default: return status >= 500
+      ? "Something went wrong on our server. Please try again later."
+      : `We couldn't complete your request (HTTP ${status}). Please try again.`;
+  }
+}
+
+async function createApiError(response: Response): Promise<ApiError> {
+  const fallback = safeStatusMessage(response.status);
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+
+  // Never expose HTML pages, Django debug tracebacks, or arbitrary server output.
+  if (!contentType.includes("json")) {
+    return new ApiError(fallback, response.status, "HTTP_ERROR");
+  }
+
+  try {
+    const payload: unknown = await response.json();
+    const validationMessage = response.status < 500
+      ? extractValidationMessage(payload)
+      : null;
+    return new ApiError(validationMessage || fallback, response.status, "HTTP_ERROR");
+  } catch {
+    return new ApiError(fallback, response.status, "HTTP_ERROR");
+  }
+}
+
 async function request<T>(
   path: string,
   token: string | null,
@@ -35,30 +110,37 @@ async function request<T>(
     headers.Authorization = `Token ${token}`;
   }
 
-  const response = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers,
+    });
+  } catch {
+    throw new ApiError(
+      "Unable to connect to SynthLab. Check your internet or server connection and try again.",
+      0,
+      "NETWORK_ERROR"
+    );
+  }
 
   if (!response.ok) {
-    const text = await response.text();
-    let message = `Request failed (${response.status})`;
-    try {
-      const parsed = JSON.parse(text);
-      message =
-        parsed.detail ??
-        parsed.non_field_errors?.[0] ??
-        JSON.stringify(parsed);
-    } catch {
-      if (text) message = text;
-    }
-    throw new Error(message);
+    throw await createApiError(response);
   }
 
   if (response.status === 204) {
     return undefined as T;
   }
-  return response.json() as Promise<T>;
+
+  try {
+    return (await response.json()) as T;
+  } catch {
+    throw new ApiError(
+      "The server returned an unexpected response. Please try again.",
+      response.status,
+      "INVALID_RESPONSE"
+    );
+  }
 }
 
 export async function login(
@@ -242,11 +324,20 @@ export function previewJob(token: string, jobId: string, limit = 10): Promise<Jo
 }
 
 async function downloadBinary(token: string, path: string, filename: string): Promise<void> {
-  const response = await fetch(`${API_BASE}${path}`, {
-    headers: { Authorization: `Token ${token}` },
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      headers: { Authorization: `Token ${token}` },
+    });
+  } catch {
+    throw new ApiError(
+      "Unable to connect to SynthLab. Check your internet or server connection and try again.",
+      0,
+      "NETWORK_ERROR"
+    );
+  }
   if (!response.ok) {
-    throw new Error(`Download failed (${response.status})`);
+    throw await createApiError(response);
   }
   const blob = await response.blob();
   const url = URL.createObjectURL(blob);

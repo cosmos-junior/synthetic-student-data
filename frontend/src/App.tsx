@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { logoutUser } from "./api";
 import { Layout } from "./components/Layout";
+import { ErrorBoundary } from "./components/common/ErrorBoundary";
 import { DatasetExplorerPage } from "./pages/DatasetExplorerPage";
 import { DatasetsPage } from "./pages/DatasetsPage";
 import { EvaluationPage } from "./pages/EvaluationPage";
@@ -80,6 +81,7 @@ export function App() {
   );
 
   return (
+    <ErrorBoundary>
     <BrowserRouter>
       <Routes>
         <Route
@@ -127,6 +129,7 @@ export function App() {
         <Route path="*" element={<Navigate to={token ? "/dashboard" : "/login"} replace />} />
       </Routes>
     </BrowserRouter>
+    </ErrorBoundary>
   );
 }
 
