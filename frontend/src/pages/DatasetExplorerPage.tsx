@@ -19,17 +19,26 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isNonNegativeInteger(value: unknown): value is number {
+  return Number.isInteger(value) && Number(value) >= 0;
+}
+
 function isDatasetProfile(profile: unknown): profile is DatasetProfile {
   if (!isRecord(profile)) return false;
 
-  const numericFields = [
-    "row_count",
-    "column_count",
-    "duplicate_rows",
-    "missing_count",
-    "missing_pct",
-  ];
-  if (!numericFields.every((field) => Number.isFinite(profile[field]))) return false;
+  if (
+    !isNonNegativeInteger(profile.row_count) ||
+    !isNonNegativeInteger(profile.column_count) ||
+    !isNonNegativeInteger(profile.duplicate_rows) ||
+    profile.duplicate_rows > profile.row_count ||
+    !isNonNegativeInteger(profile.missing_count) ||
+    profile.missing_count > profile.row_count * profile.column_count ||
+    !Number.isFinite(profile.missing_pct) ||
+    Number(profile.missing_pct) < 0 ||
+    Number(profile.missing_pct) > 100
+  ) {
+    return false;
+  }
 
   const stringArrayFields = [
     "numerical_columns",
@@ -49,19 +58,51 @@ function isDatasetProfile(profile: unknown): profile is DatasetProfile {
     return false;
   }
 
+  const optionalStringArrayFields = [
+    "constant_columns",
+    "invalid_numeric_columns",
+  ];
+  if (
+    !optionalStringArrayFields.every(
+      (field) =>
+        profile[field] === undefined ||
+        (Array.isArray(profile[field]) &&
+          profile[field].every((value) => typeof value === "string"))
+    )
+  ) {
+    return false;
+  }
+
   if (
     !Array.isArray(profile.columns) ||
+    profile.columns.length !== profile.column_count ||
     !profile.columns.every(
       (column) =>
         isRecord(column) &&
         typeof column.name === "string" &&
         typeof column.detected_sdtype === "string" &&
         typeof column.pandas_dtype === "string" &&
-        Number.isFinite(column.missing_count) &&
+        isNonNegativeInteger(column.missing_count) &&
         Number.isFinite(column.missing_pct) &&
-        Number.isFinite(column.unique_count) &&
+        isNonNegativeInteger(column.unique_count) &&
+        Number(column.missing_pct) >= 0 &&
+        Number(column.missing_pct) <= 100 &&
         typeof column.is_identifier === "boolean" &&
-        typeof column.is_sensitive === "boolean"
+        typeof column.is_sensitive === "boolean" &&
+        (column.is_constant === undefined ||
+          typeof column.is_constant === "boolean") &&
+        (column.has_invalid_numeric === undefined ||
+          typeof column.has_invalid_numeric === "boolean")
+    )
+  ) {
+    return false;
+  }
+  if (
+    profile.columns.some(
+      (column) =>
+        isRecord(column) &&
+        (Number(column.missing_count) > Number(profile.row_count) ||
+          Number(column.unique_count) > Number(profile.row_count))
     )
   ) {
     return false;

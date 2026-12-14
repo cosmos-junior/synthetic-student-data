@@ -170,6 +170,28 @@ describe("Dataset Explorer review workflows", () => {
     expect(api.fetchCategoryInconsistencies).not.toHaveBeenCalled();
   });
 
+  it("rejects invalid profile values and malformed optional profile fields", async () => {
+    api.listDatasets.mockResolvedValue([
+      {
+        ...dataset,
+        profile_json: {
+          ...dataset.profile_json,
+          missing_pct: -1,
+          constant_columns: "amount",
+        } as unknown as InstitutionalDataset["profile_json"],
+      },
+    ]);
+
+    renderExplorer();
+
+    expect(
+      await screen.findByText(/Profiling information is missing or incomplete/)
+    ).toBeInTheDocument();
+    expect(api.previewDataset).not.toHaveBeenCalled();
+    expect(api.fetchOutlierDetails).not.toHaveBeenCalled();
+    expect(api.fetchCategoryInconsistencies).not.toHaveBeenCalled();
+  });
+
   it("saves accepted category mapping, chosen outlier treatment, and privacy exclusions", async () => {
     renderExplorer();
     await screen.findByText(/Representative values: 1000/);
