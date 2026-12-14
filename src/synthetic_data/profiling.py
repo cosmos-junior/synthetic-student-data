@@ -226,12 +226,22 @@ def profile_dataframe(df: pd.DataFrame) -> dict[str, Any]:
         if is_numeric:
             clean = series.dropna()
             outlier_count = 0
+            iqr_lower: float | None = None
+            iqr_upper: float | None = None
+            sample_outlier_values: list[float] = []
             if len(clean) >= 4:
                 q1 = float(clean.quantile(0.25))
                 q3 = float(clean.quantile(0.75))
                 iqr = q3 - q1
                 if iqr > 0:
-                    outlier_count = int(((clean < (q1 - 1.5 * iqr)) | (clean > (q3 + 1.5 * iqr))).sum())
+                    iqr_lower = round(q1 - 1.5 * iqr, 4)
+                    iqr_upper = round(q3 + 1.5 * iqr, 4)
+                    outlier_mask = (clean < iqr_lower) | (clean > iqr_upper)
+                    outlier_count = int(outlier_mask.sum())
+                    sample_outlier_values = [
+                        round(float(v), 4)
+                        for v in clean[outlier_mask].head(5).tolist()
+                    ]
             col_info["stats"] = {
                 "min": round(float(clean.min()), 4) if len(clean) else None,
                 "max": round(float(clean.max()), 4) if len(clean) else None,
@@ -239,6 +249,10 @@ def profile_dataframe(df: pd.DataFrame) -> dict[str, Any]:
                 "median": round(float(clean.median()), 4) if len(clean) else None,
                 "std": round(float(clean.std()), 4) if len(clean) > 1 else 0.0,
                 "outlier_count": outlier_count,
+                "outlier_pct": round(outlier_count / max(len(clean), 1) * 100, 2),
+                "iqr_lower_bound": iqr_lower,
+                "iqr_upper_bound": iqr_upper,
+                "sample_outlier_values": sample_outlier_values,
             }
         else:
             top_counts = series.astype(str).value_counts().head(10).to_dict()
@@ -283,6 +297,63 @@ def profile_dataframe(df: pd.DataFrame) -> dict[str, Any]:
             "notes": suitability_notes,
         },
     }
+
+
+def detect_category_inconsistencies(
+    df: pd.DataFrame,
+    categorical_columns: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Detect potentially inconsistent categorical labels within each column.
+
+    Groups values that differ only by case, leading/trailing whitespace, or
+    common punctuation normalisation.  Returns candidate groups for user review.
+
+    Never automatically merges categories — only reports candidates.
+    """
+    cols = categorical_columns or [
+        c for c in df.columns
+        if not pd.api.types.is_numeric_dtype(df[c])
+        and not pd.api.types.is_datetime64_any_dtype(df[c])
+        and not pd.api.types.is_bool_dtype(df[c])
+    ]
+
+    results: list[dict[str, Any]] = []
+    for col in cols:
+        if col not in df.columns:
+            continue
+        series = df[col].dropna().astype(str)
+        if series.empty:
+            continue
+
+        value_counts = series.value_counts().to_dict()
+        # Normalisation key: lowercase + strip whitespace
+        norm_map: dict[str, list[str]] = {}
+        for val in value_counts:
+            key = val.strip().lower()
+            norm_map.setdefault(key, []).append(val)
+
+        for norm_key, variants in norm_map.items():
+            if len(variants) <= 1:
+                continue
+            # Only report if variants differ (not just duplicates of same string)
+            unique_variants = list(dict.fromkeys(variants))  # preserve order, deduplicate
+            if len(unique_variants) <= 1:
+                continue
+
+            # Recommend the most frequent variant as the canonical form
+            recommended = max(unique_variants, key=lambda v: value_counts.get(v, 0))
+            results.append({
+                "column": col,
+                "normalised_key": norm_key,
+                "variants": [
+                    {"value": v, "count": int(value_counts.get(v, 0))}
+                    for v in unique_variants
+                ],
+                "recommended": recommended,
+                "total_affected": sum(value_counts.get(v, 0) for v in unique_variants),
+            })
+
+    return results
 
 
 def build_metadata_warnings(

@@ -155,15 +155,43 @@ export function confirmDatasetMetadata(
   token: string,
   datasetId: string,
   columnOverrides: Record<string, string>,
-  preprocessingConfig: Record<string, unknown> = {}
+  preprocessingConfig: Record<string, unknown> = {},
+  quasiIdentifierColumns: string[] = [],
+  sensitiveAttributeColumns: string[] = [],
+  outlierTreatments: OutlierTreatment[] = [],
+  categoryStandardisations: CategoryStandardisation[] = []
 ): Promise<InstitutionalDataset> {
   return request<InstitutionalDataset>(`/datasets/${datasetId}/confirm-metadata/`, token, {
     method: "POST",
     body: JSON.stringify({
       column_overrides: columnOverrides,
       preprocessing_config: preprocessingConfig,
+      quasi_identifier_columns: quasiIdentifierColumns,
+      sensitive_attribute_columns: sensitiveAttributeColumns,
+      outlier_treatments: outlierTreatments,
+      category_standardisations: categoryStandardisations,
     }),
   });
+}
+
+export function fetchOutlierDetails(
+  token: string,
+  datasetId: string
+): Promise<{ dataset_id: string; outliers: OutlierDetail[] }> {
+  return request<{ dataset_id: string; outliers: OutlierDetail[] }>(
+    `/datasets/${datasetId}/outlier-details/`,
+    token
+  );
+}
+
+export function fetchCategoryInconsistencies(
+  token: string,
+  datasetId: string
+): Promise<{ dataset_id: string; inconsistencies: CategoryInconsistency[] }> {
+  return request<{ dataset_id: string; inconsistencies: CategoryInconsistency[] }>(
+    `/datasets/${datasetId}/category-inconsistencies/`,
+    token
+  );
 }
 
 export function listJobs(token: string): Promise<GenerationJob[]> {

@@ -173,6 +173,12 @@ class MetadataConfirmSerializer(serializers.Serializer):
     sensitive_attribute_columns = serializers.ListField(
         child=serializers.CharField(), required=False, default=list
     )
+    outlier_treatments = serializers.ListField(
+        child=serializers.DictField(), required=False, default=list
+    )
+    category_standardisations = serializers.ListField(
+        child=serializers.DictField(), required=False, default=list
+    )
 
 
 class GenerationJobCreateSerializer(serializers.ModelSerializer):

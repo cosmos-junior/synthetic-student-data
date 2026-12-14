@@ -14,7 +14,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
-from src.synthetic_data.profiling import build_metadata_warnings, build_sdv_metadata
+from src.synthetic_data.profiling import build_metadata_warnings, build_sdv_metadata, detect_category_inconsistencies
 
 from .models import (
     AuditLog,
@@ -256,6 +256,42 @@ class InstitutionalDatasetViewSet(viewsets.ModelViewSet):
             }
         )
 
+    @action(detail=True, methods=["get"], url_path="outlier-details")
+    def outlier_details(self, request, pk=None):
+        """Return per-column outlier details from the stored profile."""
+        dataset = self.get_object()
+        profile = dataset.profile_json or {}
+        outliers = []
+        for col_info in profile.get("columns", []):
+            stats = col_info.get("stats")
+            if not stats or not stats.get("outlier_count"):
+                continue
+            outliers.append({
+                "column": col_info["name"],
+                "detection_method": "IQR (1.5 × IQR rule)",
+                "lower_bound": stats.get("iqr_lower_bound"),
+                "upper_bound": stats.get("iqr_upper_bound"),
+                "outlier_count": stats["outlier_count"],
+                "outlier_pct": stats.get("outlier_pct", 0),
+                "sample_values": stats.get("sample_outlier_values", []),
+                "col_min": stats.get("min"),
+                "col_max": stats.get("max"),
+            })
+        return Response({"dataset_id": str(dataset.id), "outliers": outliers})
+
+    @action(detail=True, methods=["get"], url_path="category-inconsistencies")
+    def category_inconsistencies(self, request, pk=None):
+        """Detect potentially inconsistent categorical labels in the uploaded dataset."""
+        dataset = self.get_object()
+        file_path = settings.PROJECT_ROOT / dataset.file_path
+        df = pd.read_csv(file_path)
+        cat_cols = dataset.profile_json.get("categorical_columns", [])
+        inconsistencies = detect_category_inconsistencies(df, cat_cols)
+        return Response({
+            "dataset_id": str(dataset.id),
+            "inconsistencies": inconsistencies,
+        })
+
     @action(
         detail=True,
         methods=["post"],
@@ -271,6 +307,13 @@ class InstitutionalDatasetViewSet(viewsets.ModelViewSet):
         preprocessing_config = serializer.validated_data.get("preprocessing_config", {})
         quasi_id_cols = serializer.validated_data.get("quasi_identifier_columns", [])
         sensitive_cols = serializer.validated_data.get("sensitive_attribute_columns", [])
+        outlier_treatments = serializer.validated_data.get("outlier_treatments", [])
+        category_standardisations = serializer.validated_data.get("category_standardisations", [])
+
+        # Merge outlier and category operations into preprocessing_config
+        # so they travel with the dataset and are applied during generation
+        preprocessing_config["outlier_treatments"] = outlier_treatments
+        preprocessing_config["category_standardisations"] = category_standardisations
 
         file_path = settings.PROJECT_ROOT / dataset.file_path
         df = pd.read_csv(file_path)
