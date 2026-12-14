@@ -25,6 +25,9 @@ export interface ColumnProfile {
   missing_count: number;
   missing_pct: number;
   unique_count: number;
+  is_constant?: boolean;
+  has_invalid_numeric?: boolean;
+  rare_category_count?: number;
   is_identifier: boolean;
   is_sensitive: boolean;
   stats?: {
@@ -34,6 +37,10 @@ export interface ColumnProfile {
     median: number | null;
     std: number | null;
     outlier_count?: number;
+    outlier_pct?: number;
+    iqr_lower_bound?: number | null;
+    iqr_upper_bound?: number | null;
+    sample_outlier_values?: number[];
   };
   top_categories?: Record<string, number>;
 }
@@ -48,12 +55,19 @@ export interface DatasetProfile {
   categorical_columns: string[];
   boolean_columns: string[];
   datetime_columns: string[];
+  constant_columns?: string[];
+  invalid_numeric_columns?: string[];
   identifier_candidates: string[];
   sensitive_candidates: string[];
   quasi_identifier_candidates?: { column: string; reason: string }[];
   privacy_suggestion_reasons?: Record<string, Record<string, string>>;
   columns: ColumnProfile[];
   correlation_matrix: Record<string, Record<string, number>>;
+  suitability?: {
+    suitable_for_synthesis: boolean;
+    modeling_column_count: number;
+    notes: string[];
+  };
 }
 
 export interface InstitutionalDataset {
