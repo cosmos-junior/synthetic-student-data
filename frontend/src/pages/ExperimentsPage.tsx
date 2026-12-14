@@ -164,7 +164,7 @@ export function ExperimentsPage({ token }: { token: string }) {
                 <div>Quality: {j.evaluation_json?.fidelity?.quality_overall ?? "—"}</div>
                 <div>DCR Protection: {String(j.evaluation_json?.privacy?.dcr_baseline_protection ?? "—")}</div>
                 <div>Privacy Label: {String(j.evaluation_json?.privacy?.privacy_risk_label ?? "—")}</div>
-                <div>Formal DP: {j.evaluation_json?.privacy?.is_formal_differential_privacy === false ? "No (empirical only)" : "—"}</div>
+                <div>Formal DP: {(j.evaluation_json?.privacy as Record<string, unknown> | undefined)?.is_formal_differential_privacy === false ? "No (empirical only)" : "—"}</div>
                 <div className="text-slate-400">Fidelity eval: {j.fidelity_eval_version || "N/A"} · Privacy eval: {j.privacy_eval_version || "N/A"}</div>
               </div>
             ))}

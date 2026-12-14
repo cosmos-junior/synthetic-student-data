@@ -111,8 +111,10 @@ export function EvaluationPage({ token }: { token: string }) {
   const normalizedRows = useMemo(
     () =>
       evaluations.map((e) => {
-        const f = e.fidelity ?? {};
+        const f = (e.fidelity ?? {}) as Record<string, unknown>;
         const jobId = String(e.job_id ?? e.id);
+        const corrDetails = f.correlation_details as Record<string, unknown> | undefined;
+        const missingDetails = f.missing_value_details as Record<string, unknown> | undefined;
         return {
           id: e.id,
           jobId,
@@ -128,15 +130,15 @@ export function EvaluationPage({ token }: { token: string }) {
           column_pair_trends: toNumericOrNull(e.column_pair_trends ?? f.column_pair_trends),
           data_validity: toNumericOrNull(e.data_validity ?? f.data_validity),
           wasserstein_mean: toNumericOrNull(e.wasserstein_mean ?? f.wasserstein_mean),
-          wasserstein_applicable: (f.wasserstein_applicable ?? true) as boolean,
+          wasserstein_applicable: f.wasserstein_applicable !== false,
           correlation_mae: toNumericOrNull(e.correlation_mae ?? f.correlation_mae),
-          correlation_applicable: (f.correlation_details?.applicable ?? (e.correlation_mae !== null)) as boolean,
+          correlation_applicable: corrDetails ? corrDetails.applicable !== false : (e.correlation_mae !== null),
           rare_category_preservation: toNumericOrNull(
             e.rare_category_preservation ?? f.rare_category_preservation
           ),
-          rare_category_applicable: (f.rare_category_applicable ?? true) as boolean,
+          rare_category_applicable: f.rare_category_applicable !== false,
           missing_value_similarity: toNumericOrNull(
-            e.missing_value_similarity ?? (f.missing_value_details?.overall_similarity ?? f.missing_value_similarity)
+            e.missing_value_similarity ?? (missingDetails?.overall_similarity as number | undefined) ?? f.missing_value_similarity
           ),
           fidelity_eval_version: String(f.eval_version ?? ""),
         };

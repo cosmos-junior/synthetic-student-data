@@ -167,7 +167,7 @@ export function PrivacyPage({ token }: { token: string }) {
                   const p = j.evaluation_json.privacy ?? {};
                   const label = String(p.privacy_risk_label ?? "Unavailable");
                   const miaStatus = String(p.mia_status ?? "insufficient_sample");
-                  const disclosureApplicable = p.disclosure_applicable !== false;
+                  const disclosureApplicable = (p as Record<string, unknown>).disclosure_applicable !== false;
                   return (
                     <tr key={j.id}>
                       <td className="px-4 py-3 font-semibold text-slate-900">
