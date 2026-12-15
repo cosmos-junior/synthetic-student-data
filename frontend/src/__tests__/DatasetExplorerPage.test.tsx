@@ -124,8 +124,23 @@ describe("Dataset Explorer review workflows", () => {
     renderExplorer();
 
     expect(await screen.findByText("Synthetic Data Readiness")).toBeInTheDocument();
-    expect(screen.getByText("Generation model guidance")).toBeInTheDocument();
+    expect(screen.getByText("Dataset suitability recommendations")).toBeInTheDocument();
+    expect(screen.getByText("Generation model comparison")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Continue to generation" })).toHaveAttribute(
+      "href",
+      "/generate?dataset=dataset-1"
+    );
     expect(api.listDatasets).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows an explicit error when dataset profiles cannot be loaded", async () => {
+    api.listDatasets.mockRejectedValue(new Error("Service unavailable"));
+
+    renderExplorer();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Dataset profiles could not be loaded."
+    );
   });
 
   it("updates the readiness assessment when another dataset is selected", async () => {

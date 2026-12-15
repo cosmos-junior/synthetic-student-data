@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
 import { Download, Play, Sparkles } from "lucide-react";
 import {
   createBatchJobs,
@@ -11,7 +12,10 @@ import {
 import type { GenerationJob, JobPreview, ModelType } from "../types";
 
 export function GeneratePage({ token }: { token: string }) {
-  const [selectedDatasetId, setSelectedDatasetId] = useState<string>("");
+  const [searchParams] = useSearchParams();
+  const [selectedDatasetId, setSelectedDatasetId] = useState<string>(
+    () => searchParams.get("dataset") ?? ""
+  );
   const [modelSelection, setModelSelection] = useState<ModelType | "all">("gaussian_copula");
   const [numRows, setNumRows] = useState(500);
   const [randomSeed, setRandomSeed] = useState(42);

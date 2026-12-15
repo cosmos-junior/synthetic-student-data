@@ -490,7 +490,11 @@ export function DatasetExplorerPage({ token }: { token: string }) {
         </div>
       </div>
 
-      <ReadinessAssessmentCard key={activeDataset.id} profile={profile} />
+      <ReadinessAssessmentCard
+        key={activeDataset.id}
+        profile={profile}
+        datasetId={activeDataset.id}
+      />
 
       <section className="bg-white rounded-xl border border-slate-200 p-5">
         <h2 className="text-base font-semibold text-slate-900 mb-3">Data Quality: Missing % &amp; Outlier Counts</h2>
