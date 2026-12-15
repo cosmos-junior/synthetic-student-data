@@ -2,16 +2,22 @@
 
 import uuid
 import math
+from datetime import timedelta
 import pandas as pd
+from django.contrib.auth import get_user_model, logout as django_logout
 from django.conf import settings
 from django.db import transaction
 from django.http import FileResponse, HttpResponse
+from django.middleware.csrf import get_token
 from django.utils import timezone
+from django.utils.decorators import method_decorator
+from django.views.decorators.csrf import ensure_csrf_cookie
 from rest_framework import status, viewsets
+from rest_framework.authentication import SessionAuthentication
 from rest_framework.authtoken.models import Token
 from rest_framework.decorators import action
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
@@ -43,6 +49,7 @@ from .serializers import (
     MLUtilityEvaluationSerializer,
     MLUtilityRunSerializer,
     RegisterSerializer,
+    RefreshTokenSerializer,
     UserProfileSerializer,
     WorkspaceSerializer,
 )
@@ -59,6 +66,54 @@ from .tasks import (
     run_ml_utility_task,
 )
 from src.synthetic_data.evaluate_models import recommend_ml_targets
+
+from .authentication import ExpiringTokenAuthentication
+
+
+def _issue_auth_token(user):
+    with transaction.atomic():
+        locked_user = get_user_model().objects.select_for_update().get(pk=user.pk)
+        token, created = Token.objects.get_or_create(user=locked_user)
+        expires_at = token.created + timedelta(seconds=settings.API_TOKEN_TTL_SECONDS)
+        if not created and expires_at <= timezone.now():
+            token.delete()
+            token = Token.objects.create(user=locked_user)
+    return token
+
+
+def _rotate_auth_token(user):
+    with transaction.atomic():
+        locked_user = get_user_model().objects.select_for_update().get(pk=user.pk)
+        Token.objects.filter(user=locked_user).delete()
+        return Token.objects.create(user=locked_user)
+
+
+def _auth_token_response(token):
+    expires_at = token.created + timedelta(seconds=settings.API_TOKEN_TTL_SECONDS)
+    return {"expires_at": expires_at.isoformat()}
+
+
+def _set_auth_cookie(response, token, remember_me=True):
+    response.set_cookie(
+        settings.AUTH_TOKEN_COOKIE_NAME,
+        token.key,
+        max_age=settings.API_TOKEN_TTL_SECONDS if remember_me else None,
+        httponly=True,
+        secure=settings.AUTH_TOKEN_COOKIE_SECURE,
+        samesite=settings.AUTH_TOKEN_COOKIE_SAMESITE,
+        path="/",
+    )
+    response["Cache-Control"] = "no-store"
+    return response
+
+
+def _clear_auth_cookie(response):
+    response.delete_cookie(
+        settings.AUTH_TOKEN_COOKIE_NAME,
+        path="/",
+        samesite=settings.AUTH_TOKEN_COOKIE_SAMESITE,
+    )
+    return response
 
 
 def _job_dataset_snapshots(dataset):
@@ -102,40 +157,67 @@ class HealthCheckView(APIView):
         return Response({"status": "ok", "service": "synthetic-student-data-api"})
 
 
+@method_decorator(ensure_csrf_cookie, name="dispatch")
+class AuthCsrfView(APIView):
+    """Issue a CSRF token for browser requests that use cookie authentication."""
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        return Response({"csrf_token": get_token(request._request)})
+
+
 class RegisterView(APIView):
-    """Register a new user and issue an API token (rate-limited)."""
+    """Register a new user and issue an HttpOnly authentication cookie."""
 
     permission_classes = [AllowAny]
+    authentication_classes = []
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "auth"
 
     def post(self, request):
+        SessionAuthentication().enforce_csrf(request)
         serializer = RegisterSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         user = serializer.save()
-        token, _ = Token.objects.get_or_create(user=user)
-        return Response(
-            {"token": token.key, "user": UserProfileSerializer(user).data},
+        token = _issue_auth_token(user)
+        response = Response(
+            {**_auth_token_response(token), "user": UserProfileSerializer(user).data},
             status=status.HTTP_201_CREATED,
         )
+        return _set_auth_cookie(response, token)
 
 
 class LoginView(APIView):
-    """Authenticate via username or email and return token + profile (rate-limited)."""
+    """Authenticate via username or email and issue a rate-limited HttpOnly cookie."""
 
     permission_classes = [AllowAny]
+    authentication_classes = []
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "auth"
 
     def post(self, request):
+        SessionAuthentication().enforce_csrf(request)
         serializer = LoginSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         user = serializer.validated_data["user"]
-        token, _ = Token.objects.get_or_create(user=user)
-        return Response(
-            {"token": token.key, "user": UserProfileSerializer(user).data},
+        token = _issue_auth_token(user)
+        response = Response(
+            {**_auth_token_response(token), "user": UserProfileSerializer(user).data},
             status=status.HTTP_200_OK,
         )
+        return _set_auth_cookie(response, token, serializer.validated_data["remember_me"])
+
+
+class LegacyTokenLoginView(LoginView):
+    """Keep JSON-token login for existing non-browser API clients."""
+
+    def post(self, request):
+        response = super().post(request)
+        if response.status_code == status.HTTP_200_OK:
+            response.data["token"] = response.cookies[settings.AUTH_TOKEN_COOKIE_NAME].value
+        return response
 
 
 class AuthStatusView(APIView):
@@ -150,11 +232,30 @@ class AuthStatusView(APIView):
 
 
 class LogoutView(APIView):
-    """Invalidate the caller's DRF auth token."""
+    """Invalidate the caller's DRF token and clear its browser cookie."""
 
     def post(self, request):
-        Token.objects.filter(user=request.user).delete()
-        return Response({"detail": "Signed out successfully."})
+        if isinstance(request.auth, Token):
+            request.auth.delete()
+        else:
+            django_logout(request)
+        return _clear_auth_cookie(Response({"detail": "Signed out successfully."}))
+
+
+class RefreshTokenView(APIView):
+    """Rotate a valid token and refresh its HttpOnly cookie."""
+
+    authentication_classes = [ExpiringTokenAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        serializer = RefreshTokenSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        token = _rotate_auth_token(request.user)
+        response = Response(_auth_token_response(token))
+        if request.META.get("HTTP_AUTHORIZATION"):
+            response.data["token"] = token.key
+        return _set_auth_cookie(response, token, serializer.validated_data["remember_me"])
 
 
 class ProfileView(APIView):
@@ -173,9 +274,16 @@ class ChangePasswordView(APIView):
         user = request.user
         user.set_password(serializer.validated_data["new_password"])
         user.save()
-        Token.objects.filter(user=user).delete()
-        new_token = Token.objects.create(user=user)
-        return Response({"detail": "Password updated successfully.", "token": new_token.key})
+        new_token = _rotate_auth_token(user)
+        response = Response(
+            {
+                "detail": "Password updated successfully.",
+                **_auth_token_response(new_token),
+            }
+        )
+        if request.META.get("HTTP_AUTHORIZATION"):
+            response.data["token"] = new_token.key
+        return _set_auth_cookie(response, new_token, serializer.validated_data["remember_me"])
 
 
 class WorkspaceViewSet(viewsets.ModelViewSet):

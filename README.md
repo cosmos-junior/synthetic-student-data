@@ -16,7 +16,7 @@ To design and develop a privacy-aware framework for generating and evaluating sy
 
 ## Architecture & Repository Structure
 - `src/synthetic_data/`: Core ML/data-science pipeline (`schema.py`, `validation.py`, `profiling.py`, `configure_metadata.py`, `generation_utils.py`, `generate_gaussian_copula.py`, `generate_ctgan.py`, `generate_tvae.py`, `evaluate_models.py`, `visualize_evaluation.py`).
-- `backend/`: Django + Django REST Framework API (`datasets` app, token auth, ownership isolation, Celery/Redis background tasks, ReportLab PDF export, OpenAPI/Swagger at `/api/docs/`).
+- `backend/`: Django + Django REST Framework API (`datasets` app, CSRF-protected HttpOnly cookie auth with bearer-token API compatibility, ownership isolation, Celery/Redis background tasks, ReportLab PDF export, OpenAPI/Swagger at `/api/docs/`).
 - `frontend/`: React + TypeScript + Vite + Tailwind CSS + Recharts + TanStack Query + React Router + React Hook Form + Zod hybrid dashboard.
 - `tests/`: Automated Python unit tests (`pytest`).
 - `docs/`: Technical reports and codebase guides.
@@ -35,7 +35,11 @@ python -m venv .class
 pip install -r requirements.txt
 pip install -r backend\requirements.txt
 ```
-Copy `.env.example` to `.env` and set secrets/database settings as needed.
+Copy `.env.example` to `.env` for reference and configure the values in the backend process environment. Django does not load `.env` files automatically.
+
+For production, set `DJANGO_ENV=production`, a unique `DJANGO_SECRET_KEY` (at least 50 characters with sufficient randomness), an explicit comma-separated `DJANGO_ALLOWED_HOSTS` list, and a reachable `REDIS_URL`. Production refuses the development secret, wildcard hosts, missing Redis, and `DEBUG=True`; HTTPS redirects, secure cookies, and HSTS are enabled. Set `CORS_ALLOWED_ORIGINS` and `CSRF_TRUSTED_ORIGINS` to the actual HTTPS frontend origins. Browser authentication uses an HttpOnly cookie with CSRF protection; `/api/auth/token/` retains JSON bearer-token login for non-browser integrations, and existing bearer-token requests remain supported. Do not use the legacy token endpoint from browser JavaScript. The cookie-backed token lifetime defaults to seven days and can be set with `API_TOKEN_TTL_SECONDS`; refresh rotates the token, and expired sessions must sign in again. Existing browser users must sign in again once after upgrading because stored bearer tokens are removed from browser storage.
+
+Login and registration throttling use Django's configured cache. Development can use local-memory cache; production requires Redis so throttling is shared across workers. Keep the frontend and API on the same site (for example `localhost` for both in development) for the default `SameSite=Lax` cookie. Do not put production secrets in source control or expose them through frontend environment variables.
 
 ### 2. Backend (Django REST API)
 ```powershell

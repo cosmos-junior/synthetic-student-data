@@ -5,6 +5,7 @@ from rest_framework.routers import DefaultRouter
 
 from .views import (
     AuthStatusView,
+    AuthCsrfView,
     ChangePasswordView,
     DashboardSummaryView,
     EvaluationResultListView,
@@ -18,6 +19,7 @@ from .views import (
     MLUtilityTargetsView,
     ProfileView,
     RegisterView,
+    RefreshTokenView,
     RunEvaluationView,
     WorkspaceViewSet,
 )
@@ -29,10 +31,12 @@ router.register("jobs", GenerationJobViewSet, basename="generation-job")
 
 urlpatterns = [
     path("health/", HealthCheckView.as_view(), name="health-check"),
+    path("auth/csrf/", AuthCsrfView.as_view(), name="auth-csrf"),
     path("auth/register/", RegisterView.as_view(), name="auth-register"),
     path("auth/login/", LoginView.as_view(), name="auth-login"),
     path("auth/status/", AuthStatusView.as_view(), name="auth-status"),
     path("auth/logout/", LogoutView.as_view(), name="auth-logout"),
+    path("auth/refresh/", RefreshTokenView.as_view(), name="auth-refresh"),
     path("auth/me/", ProfileView.as_view(), name="auth-profile"),
     path("auth/change-password/", ChangePasswordView.as_view(), name="auth-change-password"),
     path("dashboard/summary/", DashboardSummaryView.as_view(), name="dashboard-summary"),

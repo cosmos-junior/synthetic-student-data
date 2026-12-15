@@ -1,13 +1,16 @@
 """API, auth, workspace, upload, profiling, and workflow tests for the datasets backend."""
 
 from pathlib import Path
+from datetime import timedelta
 from unittest.mock import patch
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.utils import timezone
 from django.urls import reverse
 from rest_framework import status
-from rest_framework.test import APITestCase
+from rest_framework.test import APIClient, APITestCase
+from rest_framework.authtoken.models import Token
 
 from .models import EvaluationResult, GenerationJob, InstitutionalDataset, MLUtilityEvaluation, Workspace
 
@@ -22,12 +25,17 @@ class DatasetAPITests(APITestCase):
             username="other", email="other@example.com", password="secure-password-456"
         )
 
+    def set_csrf_header(self):
+        response = self.client.get(reverse("auth-csrf"))
+        self.client.credentials(HTTP_X_CSRFTOKEN=response.data["csrf_token"])
+
     def test_health_check_is_public(self):
         response = self.client.get(reverse("health-check"))
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.data["status"], "ok")
 
     def test_register_login_by_email_change_password_and_logout(self):
+        self.set_csrf_header()
         reg_resp = self.client.post(
             reverse("auth-register"),
             {
@@ -42,6 +50,8 @@ class DatasetAPITests(APITestCase):
         )
         self.assertEqual(reg_resp.status_code, status.HTTP_201_CREATED)
         self.assertEqual(reg_resp.data["user"]["full_name"], "Jane Doe")
+        self.assertNotIn("token", reg_resp.data)
+        self.assertTrue(self.client.cookies[settings.AUTH_TOKEN_COOKIE_NAME]["httponly"])
 
         # Duplicate email rejected
         dup_resp = self.client.post(
@@ -60,15 +70,16 @@ class DatasetAPITests(APITestCase):
         # Login using email
         login_resp = self.client.post(
             reverse("auth-login"),
-            {"identifier": "new@example.com", "password": "strongpassword99"},
+            {"identifier": "new@example.com", "password": "strongpassword99", "remember_me": False},
             format="json",
         )
         self.assertEqual(login_resp.status_code, status.HTTP_200_OK)
-        token = login_resp.data["token"]
+        self.assertNotIn("token", login_resp.data)
+        self.assertEqual(self.client.cookies[settings.AUTH_TOKEN_COOKIE_NAME]["max-age"], "")
 
-        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token}")
         status_resp = self.client.get(reverse("auth-status"))
         self.assertTrue(status_resp.data["authenticated"])
+        old_cookie = self.client.cookies[settings.AUTH_TOKEN_COOKIE_NAME].value
 
         # Change password rotates token
         cp_resp = self.client.post(
@@ -77,20 +88,139 @@ class DatasetAPITests(APITestCase):
                 "current_password": "strongpassword99",
                 "new_password": "evenstrongerpassword123",
                 "confirm_password": "evenstrongerpassword123",
+                "remember_me": False,
             },
             format="json",
         )
         self.assertEqual(cp_resp.status_code, status.HTTP_200_OK)
-        new_token = cp_resp.data["token"]
-        self.assertNotEqual(token, new_token)
+        self.assertNotIn("token", cp_resp.data)
+        self.assertNotEqual(old_cookie, self.client.cookies[settings.AUTH_TOKEN_COOKIE_NAME].value)
 
-        self.client.credentials(HTTP_AUTHORIZATION=f"Token {new_token}")
         logout_resp = self.client.post(reverse("auth-logout"))
         self.assertEqual(logout_resp.status_code, status.HTTP_200_OK)
+        self.assertFalse(self.client.cookies[settings.AUTH_TOKEN_COOKIE_NAME].value)
 
     def test_jobs_require_authentication(self):
         response = self.client.get(reverse("generation-job-list"))
         self.assertIn(response.status_code, (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN))
+
+    def test_expired_token_is_rejected(self):
+        token = Token.objects.create(user=self.user)
+        Token.objects.filter(pk=token.pk).update(
+            created=timezone.now() - timedelta(seconds=settings.API_TOKEN_TTL_SECONDS + 1)
+        )
+        self.client.cookies[settings.AUTH_TOKEN_COOKIE_NAME] = token.key
+        cookie_response = self.client.get(reverse("generation-job-list"))
+        self.assertEqual(cookie_response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        self.client.cookies.pop(settings.AUTH_TOKEN_COOKIE_NAME)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+
+        response = self.client.get(reverse("generation-job-list"))
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_refresh_rotates_token_and_logout_revokes_it(self):
+        token = Token.objects.create(user=self.user)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+
+        refresh_response = self.client.post(reverse("auth-refresh"), {}, format="json")
+
+        self.assertEqual(refresh_response.status_code, status.HTTP_200_OK)
+        self.assertIn("token", refresh_response.data)
+        new_token = refresh_response.data["token"]
+        self.assertNotEqual(token.key, new_token)
+        self.assertIn("expires_at", refresh_response.data)
+        self.assertFalse(Token.objects.filter(key=token.key).exists())
+
+        self.client.credentials()
+        self.set_csrf_header()
+        logout_response = self.client.post(reverse("auth-logout"))
+        self.assertEqual(logout_response.status_code, status.HTTP_200_OK)
+        self.assertFalse(Token.objects.filter(key=new_token).exists())
+
+    def test_existing_bearer_token_clients_remain_supported(self):
+        self.set_csrf_header()
+        login_response = self.client.post(
+            reverse("api-token-auth"),
+            {"identifier": self.user.username, "password": "secure-password-123"},
+            format="json",
+        )
+        self.assertEqual(login_response.status_code, status.HTTP_200_OK)
+        token = login_response.data["token"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token}")
+
+        profile_response = self.client.get(reverse("auth-profile"))
+        logout_response = self.client.post(reverse("auth-logout"))
+
+        self.assertEqual(profile_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(profile_response.data["username"], self.user.username)
+        self.assertEqual(logout_response.status_code, status.HTTP_200_OK)
+        self.assertFalse(Token.objects.filter(key=token).exists())
+
+    def test_login_failures_do_not_disclose_account_state(self):
+        self.set_csrf_header()
+        self.user.is_active = False
+        self.user.save(update_fields=["is_active"])
+
+        missing_user = self.client.post(
+            reverse("auth-login"),
+            {"identifier": "missing@example.com", "password": "valid-password"},
+            format="json",
+        )
+        inactive_user = self.client.post(
+            reverse("auth-login"),
+            {"identifier": self.user.username, "password": "secure-password-123"},
+            format="json",
+        )
+
+        self.assertEqual(missing_user.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(inactive_user.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(missing_user.data, inactive_user.data)
+
+    def test_registration_rejects_passwords_shorter_than_twelve_characters(self):
+        self.set_csrf_header()
+        response = self.client.post(
+            reverse("auth-register"),
+            {
+                "username": "short_password_user",
+                "email": "short@example.com",
+                "password": "short-pass1",
+                "confirm_password": "short-pass1",
+                "terms_accepted": True,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("password", response.data)
+
+    def test_cookie_authentication_requires_csrf_for_unsafe_requests(self):
+        client = APIClient(enforce_csrf_checks=True)
+        login_response = client.post(
+            reverse("auth-login"),
+            {"identifier": self.user.username, "password": "secure-password-123"},
+            format="json",
+        )
+        self.assertEqual(login_response.status_code, status.HTTP_403_FORBIDDEN)
+
+        csrf_response = client.get(reverse("auth-csrf"))
+        csrf_token = csrf_response.data["csrf_token"]
+        login_response = client.post(
+            reverse("auth-login"),
+            {"identifier": self.user.username, "password": "secure-password-123"},
+            format="json",
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(login_response.status_code, status.HTTP_200_OK)
+
+        logout_response = client.post(reverse("auth-logout"))
+        self.assertEqual(logout_response.status_code, status.HTTP_403_FORBIDDEN)
+        logout_response = client.post(
+            reverse("auth-logout"),
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(logout_response.status_code, status.HTTP_200_OK)
 
     def test_workspace_and_quoted_csv_upload_profile_preview_metadata_and_ownership(self):
         self.client.force_authenticate(user=self.user)
@@ -817,7 +947,7 @@ class DatasetAPITests(APITestCase):
         self.client.delete(reverse("institutional-dataset-detail", args=[ds_b_id]))
 
 
-class SecurityAndOwnershipTests(APITestCase):
+class DatasetEvaluationSecurityTests(APITestCase):
     """Cross-user access, unsafe uploads, and privacy config enforcement tests."""
 
     def setUp(self):
@@ -873,17 +1003,21 @@ class SecurityAndOwnershipTests(APITestCase):
         self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
 
     def test_user_b_cannot_access_user_a_generation_job(self):
-        self.client.force_authenticate(user=self.user_a)
-        job_resp = self.client.post(
-            reverse("generation-job-list"),
-            {"model_type": "gaussian_copula", "num_rows": 20, "random_seed": 1},
-            format="json",
+        job = GenerationJob.objects.create(
+            model_type=GenerationJob.ModelType.GAUSSIAN_COPULA,
+            num_rows=20,
+            status=GenerationJob.Status.COMPLETED,
+            created_by=self.user_a,
         )
-        self.assertEqual(job_resp.status_code, status.HTTP_201_CREATED)
-        job_id = job_resp.data["id"]
+        job_id = str(job.id)
 
         self.client.force_authenticate(user=self.user_b)
-        for url_name in ["generation-job-detail", "generation-job-preview", "generation-job-download"]:
+        for url_name in [
+            "generation-job-detail",
+            "generation-job-preview",
+            "generation-job-download",
+            "generation-job-report-pdf",
+        ]:
             resp = self.client.get(reverse(url_name, args=[job_id]))
             self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND,
                              msg=f"{url_name} should return 404 for user_b")
@@ -893,12 +1027,60 @@ class SecurityAndOwnershipTests(APITestCase):
         self.assertEqual(list_resp.status_code, status.HTTP_200_OK)
         self.assertEqual(len(list_resp.data), 0)
 
-        # Cleanup
-        self.client.force_authenticate(user=self.user_a)
-        job_obj = GenerationJob.objects.get(id=job_id)
-        out_path = Path(settings.PROJECT_ROOT) / job_obj.output_file
-        if out_path.exists():
-            out_path.unlink()
+    def test_user_b_cannot_access_user_a_evaluations(self):
+        job = GenerationJob.objects.create(
+            model_type=GenerationJob.ModelType.GAUSSIAN_COPULA,
+            status=GenerationJob.Status.COMPLETED,
+            created_by=self.user_a,
+        )
+        MLUtilityEvaluation.objects.create(
+            generation_job=job,
+            model_name="Gaussian Copula",
+            target_column="target",
+            task_type=MLUtilityEvaluation.TaskType.CLASSIFICATION,
+            created_by=self.user_a,
+        )
+        self.client.force_authenticate(user=self.user_b)
+
+        ml_evaluations = self.client.get(reverse("ml-utility-list"))
+        generation_evaluations = self.client.get(reverse("evaluation-list"), {"dataset": "builtin"})
+
+        self.assertEqual(ml_evaluations.status_code, status.HTTP_200_OK)
+        self.assertEqual(ml_evaluations.data, [])
+        self.assertEqual(generation_evaluations.status_code, status.HTTP_200_OK)
+        self.assertEqual(generation_evaluations.data, [])
+
+    def test_staff_can_access_other_users_datasets_and_jobs(self):
+        dataset_id = self._upload_csv(self.user_a)
+        job = GenerationJob.objects.create(
+            model_type=GenerationJob.ModelType.GAUSSIAN_COPULA,
+            status=GenerationJob.Status.COMPLETED,
+            created_by=self.user_a,
+        )
+        MLUtilityEvaluation.objects.create(
+            generation_job=job,
+            model_name="Gaussian Copula",
+            target_column="target",
+            task_type=MLUtilityEvaluation.TaskType.CLASSIFICATION,
+            created_by=self.user_a,
+        )
+        staff_user = get_user_model().objects.create_user(
+            username="staff", email="staff@example.com", password="staff-password-123", is_staff=True
+        )
+        self.assertTrue(staff_user.is_staff)
+        self.assertEqual(MLUtilityEvaluation.objects.filter(created_by=self.user_a).count(), 1)
+        self.client.force_authenticate(user=staff_user)
+
+        dataset_response = self.client.get(reverse("institutional-dataset-list"))
+        jobs_response = self.client.get(reverse("generation-job-list"))
+
+        self.assertEqual(dataset_response.status_code, status.HTTP_200_OK)
+        self.assertIn(dataset_id, [str(item["id"]) for item in dataset_response.data])
+        self.assertEqual(jobs_response.status_code, status.HTTP_200_OK)
+        self.assertIn(str(job.id), [str(item["id"]) for item in jobs_response.data])
+        evaluation_response = self.client.get(reverse("ml-utility-list"))
+        self.assertEqual(evaluation_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(evaluation_response.data), 1)
 
     def test_unauthenticated_requests_rejected(self):
         self.client.credentials()  # clear auth
@@ -1026,17 +1208,21 @@ class SecurityAndOwnershipTests(APITestCase):
         self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
 
     def test_user_b_cannot_access_user_a_generation_job(self):
-        self.client.force_authenticate(user=self.user_a)
-        job_resp = self.client.post(
-            reverse("generation-job-list"),
-            {"model_type": "gaussian_copula", "num_rows": 20, "random_seed": 1},
-            format="json",
+        job = GenerationJob.objects.create(
+            model_type=GenerationJob.ModelType.GAUSSIAN_COPULA,
+            num_rows=20,
+            status=GenerationJob.Status.COMPLETED,
+            created_by=self.user_a,
         )
-        self.assertEqual(job_resp.status_code, status.HTTP_201_CREATED)
-        job_id = job_resp.data["id"]
+        job_id = str(job.id)
 
         self.client.force_authenticate(user=self.user_b)
-        for url_name in ["generation-job-detail", "generation-job-preview", "generation-job-download"]:
+        for url_name in [
+            "generation-job-detail",
+            "generation-job-preview",
+            "generation-job-download",
+            "generation-job-report-pdf",
+        ]:
             resp = self.client.get(reverse(url_name, args=[job_id]))
             self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND,
                              msg=f"{url_name} should return 404 for user_b")
@@ -1045,11 +1231,6 @@ class SecurityAndOwnershipTests(APITestCase):
         self.assertEqual(list_resp.status_code, status.HTTP_200_OK)
         self.assertEqual(len(list_resp.data), 0)
 
-        self.client.force_authenticate(user=self.user_a)
-        job_obj = GenerationJob.objects.get(id=job_id)
-        out_path = Path(settings.PROJECT_ROOT) / job_obj.output_file
-        if out_path.exists():
-            out_path.unlink()
 
     def test_unauthenticated_requests_rejected(self):
         self.client.credentials()

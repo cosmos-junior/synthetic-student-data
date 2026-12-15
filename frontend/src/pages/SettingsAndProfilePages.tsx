@@ -44,11 +44,13 @@ export function SettingsPage() {
 
 export function ProfilePage({
   token,
+  rememberMe,
   onTokenRotated,
   onLogout,
 }: {
   token: string;
-  onTokenRotated: (newToken: string) => void;
+  rememberMe: boolean;
+  onTokenRotated: (expiresAt: string) => void;
   onLogout: () => void;
 }) {
   const { data: profile, isLoading } = useQuery({
@@ -73,8 +75,9 @@ export function ProfilePage({
         current_password: currentPassword,
         new_password: newPassword,
         confirm_password: confirmPassword,
+        remember_me: rememberMe,
       });
-      onTokenRotated(res.token);
+      onTokenRotated(res.expires_at);
       setCurrentPassword("");
       setNewPassword("");
       setConfirmPassword("");
@@ -143,7 +146,7 @@ export function ProfilePage({
           id="new_pw"
           label="New Password"
           required
-          minLength={8}
+          minLength={12}
           value={newPassword}
           onChange={(e) => setNewPassword(e.target.value)}
         />
@@ -151,7 +154,7 @@ export function ProfilePage({
           id="confirm_pw"
           label="Confirm New Password"
           required
-          minLength={8}
+          minLength={12}
           value={confirmPassword}
           onChange={(e) => setConfirmPassword(e.target.value)}
         />

@@ -16,7 +16,7 @@ const loginSchema = z.object({
 type LoginValues = z.infer<typeof loginSchema>;
 
 interface LoginPageProps {
-  onAuthenticated: (token: string, username: string, rememberMe: boolean) => void;
+  onAuthenticated: (username: string, rememberMe: boolean, expiresAt: string) => void;
 }
 
 export function LoginPage({ onAuthenticated }: LoginPageProps) {
@@ -36,7 +36,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
     setServerError(null);
     try {
       const res = await login(values.identifier.trim(), values.password, Boolean(values.rememberMe));
-      onAuthenticated(res.token, res.user.username, Boolean(values.rememberMe));
+      onAuthenticated(res.user.username, Boolean(values.rememberMe), res.expires_at);
       navigate("/dashboard", { replace: true });
     } catch (err) {
       setServerError(err instanceof Error ? err.message : "Authentication failed.");

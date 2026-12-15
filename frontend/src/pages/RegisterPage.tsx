@@ -12,8 +12,8 @@ const registerSchema = z
     full_name: z.string().min(2, "Full name must be at least 2 characters."),
     username: z.string().min(3, "Username must be at least 3 characters."),
     email: z.string().email("Please enter a valid email address."),
-    password: z.string().min(8, "Password must be at least 8 characters."),
-    confirm_password: z.string().min(8, "Please confirm your password."),
+    password: z.string().min(12, "Password must be at least 12 characters."),
+    confirm_password: z.string().min(12, "Please confirm your password."),
     terms_accepted: z.literal(true, {
       message: "You must accept the terms and privacy notice.",
     }),
@@ -26,7 +26,7 @@ const registerSchema = z
 type RegisterValues = z.infer<typeof registerSchema>;
 
 interface RegisterPageProps {
-  onAuthenticated: (token: string, username: string, rememberMe: boolean) => void;
+  onAuthenticated: (username: string, rememberMe: boolean, expiresAt: string) => void;
 }
 
 export function RegisterPage({ onAuthenticated }: RegisterPageProps) {
@@ -48,7 +48,7 @@ export function RegisterPage({ onAuthenticated }: RegisterPageProps) {
     try {
       const res = await registerUser(values);
       setSuccessMsg("Account created successfully. Redirecting to dashboard...");
-      onAuthenticated(res.token, res.user.username, true);
+      onAuthenticated(res.user.username, true, res.expires_at);
       navigate("/dashboard", { replace: true });
     } catch (err) {
       setServerError(err instanceof Error ? err.message : "Registration failed.");
@@ -86,7 +86,7 @@ export function RegisterPage({ onAuthenticated }: RegisterPageProps) {
         <PasswordField
           id="reg_password"
           label="Password"
-          placeholder="Minimum 8 characters"
+          placeholder="Minimum 12 characters"
           error={errors.password?.message}
           {...register("password")}
         />

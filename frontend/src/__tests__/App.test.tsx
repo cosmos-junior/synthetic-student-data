@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { describe, expect, it, beforeEach, vi } from "vitest";
@@ -9,6 +9,7 @@ import { LoginPage } from "../pages/LoginPage";
 import { MlUtilityPage } from "../pages/MlUtilityPage";
 import { PrivacyPage } from "../pages/PrivacyPage";
 import { RegisterPage } from "../pages/RegisterPage";
+import { AUTH_EXPIRED_EVENT } from "../api";
 
 function renderWithQuery(ui: React.ReactElement) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -20,11 +21,126 @@ describe("Authentication & Protected Routing", () => {
     localStorage.clear();
     sessionStorage.clear();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("redirects unauthenticated users to the login page", () => {
     renderWithQuery(<App />);
     expect(screen.getByText(/Sign in to SynthLab/i)).toBeInTheDocument();
+  });
+
+  it("uses the HttpOnly-cookie session without persisting an auth token", async () => {
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      if (String(input).includes("/auth/csrf/")) {
+        return Promise.resolve(new Response(JSON.stringify({ csrf_token: "test-csrf" }), { status: 200 }));
+      }
+      if (String(input).includes("/auth/login/")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              expires_at: new Date(Date.now() + 7 * 24 * 60 * 60_000).toISOString(),
+              user: {
+                id: 1,
+                username: "researcher",
+                email: "researcher@example.com",
+                full_name: "Researcher",
+                is_staff: false,
+                date_joined: "2025-01-01T00:00:00Z",
+              },
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response("[]", { status: 200 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<App />);
+    fireEvent.change(screen.getByLabelText("Username or Email"), {
+      target: { value: "researcher" },
+    });
+    fireEvent.change(screen.getByLabelText("Password"), {
+      target: { value: "a-strong-password" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Sign In/i }));
+
+    await waitFor(() => {
+      expect(localStorage.getItem("auth_session")).toBe("1");
+    });
+    expect(localStorage.getItem("auth_token")).toBeNull();
+    expect(sessionStorage.getItem("auth_token")).toBeNull();
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining("/auth/login/"),
+      expect.objectContaining({
+        credentials: "include",
+        headers: expect.objectContaining({ "X-CSRFToken": "test-csrf" }),
+      })
+    );
+  });
+
+  it("refreshes the saved token before expiry", async () => {
+    vi.useFakeTimers();
+    const expiresAt = new Date(Date.now() + 61_000).toISOString();
+    localStorage.setItem("auth_session", "1");
+    localStorage.setItem("auth_user", "researcher");
+    localStorage.setItem("auth_expires_at", expiresAt);
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      if (String(input).includes("/auth/csrf/")) {
+        return Promise.resolve(new Response(JSON.stringify({ csrf_token: "test-csrf" }), { status: 200 }));
+      }
+      if (String(input).includes("/auth/refresh/")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              expires_at: new Date(Date.now() + 7 * 24 * 60 * 60_000).toISOString(),
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response("[]", { status: 200 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      renderWithQuery(<App />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringContaining("/auth/refresh/"),
+        expect.objectContaining({
+          headers: expect.objectContaining({ "X-CSRFToken": "test-csrf" }),
+          credentials: "include",
+        })
+      );
+      expect(localStorage.getItem("auth_token")).toBeNull();
+      expect(localStorage.getItem("auth_session")).toBe("1");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears stored credentials and returns to login after an expired-session event", async () => {
+    localStorage.setItem("auth_session", "1");
+    localStorage.setItem("auth_user", "researcher");
+    localStorage.setItem("auth_expires_at", new Date(Date.now() + 5 * 60_000).toISOString());
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(new Response("[]", { status: 200 })))
+    );
+
+    renderWithQuery(<App />);
+    act(() => window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT)));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Sign in to SynthLab/i)).toBeInTheDocument();
+    });
+    expect(localStorage.getItem("auth_session")).toBeNull();
+    expect(localStorage.getItem("auth_expires_at")).toBeNull();
+    expect(sessionStorage.getItem("auth_session")).toBeNull();
   });
 
   it("toggles password visibility and validates empty login form", async () => {
@@ -59,8 +175,8 @@ describe("Authentication & Protected Routing", () => {
     fireEvent.change(screen.getByLabelText("Full Name"), { target: { value: "Jane Doe" } });
     fireEvent.change(screen.getByLabelText("Username"), { target: { value: "janedoe" } });
     fireEvent.change(screen.getByLabelText("Email Address"), { target: { value: "jane@example.com" } });
-    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "password123" } });
-    fireEvent.change(screen.getByLabelText("Confirm Password"), { target: { value: "different123" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "password1234" } });
+    fireEvent.change(screen.getByLabelText("Confirm Password"), { target: { value: "different1234" } });
 
     fireEvent.click(screen.getByRole("button", { name: /Create Account/i }));
     await waitFor(() => {

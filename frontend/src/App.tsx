@@ -1,6 +1,6 @@
-import { useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
-import { logoutUser } from "./api";
+import { AUTH_EXPIRED_EVENT, COOKIE_AUTH_TOKEN, logoutUser, refreshAuthToken } from "./api";
 import { Layout } from "./components/Layout";
 import { ErrorBoundary } from "./components/common/ErrorBoundary";
 import { DatasetExplorerPage } from "./pages/DatasetExplorerPage";
@@ -18,11 +18,32 @@ import { ProfilePage, SettingsPage } from "./pages/SettingsAndProfilePages";
 import { UploadDatasetPage } from "./pages/UploadDatasetPage";
 
 function getStoredToken(): string | null {
-  return localStorage.getItem("auth_token") || sessionStorage.getItem("auth_token");
+  localStorage.removeItem("auth_token");
+  sessionStorage.removeItem("auth_token");
+  return localStorage.getItem("auth_session") === "1" || sessionStorage.getItem("auth_session") === "1"
+    ? COOKIE_AUTH_TOKEN
+    : null;
 }
 
 function getStoredUser(): string {
   return localStorage.getItem("auth_user") || sessionStorage.getItem("auth_user") || "";
+}
+
+function getStoredTokenExpiry(): string | null {
+  return localStorage.getItem("auth_expires_at") || sessionStorage.getItem("auth_expires_at");
+}
+
+function getTokenStorage(): Storage {
+  return localStorage.getItem("auth_session") === "1" ? localStorage : sessionStorage;
+}
+
+function clearStoredAuth(): void {
+  for (const storage of [localStorage, sessionStorage]) {
+    storage.removeItem("auth_token");
+    storage.removeItem("auth_session");
+    storage.removeItem("auth_user");
+    storage.removeItem("auth_expires_at");
+  }
 }
 
 function ProtectedRoute({ token, children }: { token: string | null; children: ReactNode }) {
@@ -35,28 +56,61 @@ function ProtectedRoute({ token, children }: { token: string | null; children: R
 export function App() {
   const [token, setToken] = useState<string | null>(getStoredToken);
   const [username, setUsername] = useState<string>(getStoredUser);
+  const [tokenExpiresAt, setTokenExpiresAt] = useState<string | null>(getStoredTokenExpiry);
+  const [rememberMe, setRememberMe] = useState<boolean>(
+    localStorage.getItem("auth_session") === "1"
+  );
 
-  function handleAuthenticated(newToken: string, user: string, rememberMe = true) {
-    const storage = rememberMe ? localStorage : sessionStorage;
-    const other = rememberMe ? sessionStorage : localStorage;
+  const clearAuthState = useCallback(() => {
+    clearStoredAuth();
+    setToken(null);
+    setUsername("");
+    setTokenExpiresAt(null);
+  }, []);
+
+  const handleAuthenticated = useCallback((user: string, shouldRemember: boolean, expiresAt: string) => {
+    const storage = shouldRemember ? localStorage : sessionStorage;
+    const other = shouldRemember ? sessionStorage : localStorage;
     other.removeItem("auth_token");
+    other.removeItem("auth_session");
     other.removeItem("auth_user");
-    storage.setItem("auth_token", newToken);
+    other.removeItem("auth_expires_at");
+    storage.setItem("auth_session", "1");
     storage.setItem("auth_user", user);
-    setToken(newToken);
+    storage.setItem("auth_expires_at", expiresAt);
+    setToken(COOKIE_AUTH_TOKEN);
     setUsername(user);
-  }
+    setTokenExpiresAt(expiresAt);
+    setRememberMe(shouldRemember);
+  }, []);
 
-  function handleTokenRotated(newToken: string) {
-    if (localStorage.getItem("auth_token")) {
-      localStorage.setItem("auth_token", newToken);
-    } else {
-      sessionStorage.setItem("auth_token", newToken);
-    }
-    setToken(newToken);
-  }
+  const handleTokenRotated = useCallback((expiresAt: string) => {
+    const storage = getTokenStorage();
+    storage.setItem("auth_session", "1");
+    storage.setItem("auth_expires_at", expiresAt);
+    setTokenExpiresAt(expiresAt);
+  }, []);
 
-  async function handleLogout() {
+  useEffect(() => {
+    window.addEventListener(AUTH_EXPIRED_EVENT, clearAuthState);
+    return () => window.removeEventListener(AUTH_EXPIRED_EVENT, clearAuthState);
+  }, [clearAuthState]);
+
+  useEffect(() => {
+    if (!token || !tokenExpiresAt) return;
+    const expiry = Date.parse(tokenExpiresAt);
+    if (!Number.isFinite(expiry)) return;
+
+    const refreshDelay = Math.max(0, expiry - Date.now() - 60_000);
+    const timer = window.setTimeout(() => {
+      void refreshAuthToken(token, rememberMe)
+        .then((response) => handleTokenRotated(response.expires_at))
+        .catch(clearAuthState);
+    }, refreshDelay);
+    return () => window.clearTimeout(timer);
+  }, [token, tokenExpiresAt, rememberMe, handleTokenRotated, clearAuthState]);
+
+  const handleLogout = useCallback(async () => {
     if (token) {
       try {
         await logoutUser(token);
@@ -64,13 +118,8 @@ export function App() {
         // Clear local session even if token already expired
       }
     }
-    localStorage.removeItem("auth_token");
-    localStorage.removeItem("auth_user");
-    sessionStorage.removeItem("auth_token");
-    sessionStorage.removeItem("auth_user");
-    setToken(null);
-    setUsername("");
-  }
+    clearAuthState();
+  }, [token, clearAuthState]);
 
   const protectedShell = (page: ReactNode) => (
     <ProtectedRoute token={token}>
@@ -121,6 +170,7 @@ export function App() {
           element={protectedShell(
             <ProfilePage
               token={token!}
+              rememberMe={rememberMe}
               onTokenRotated={handleTokenRotated}
               onLogout={() => void handleLogout()}
             />

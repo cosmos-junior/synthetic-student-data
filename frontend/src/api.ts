@@ -19,7 +19,11 @@ import type {
 } from "./types";
 
 export const API_BASE =
-  import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8000/api";
+  import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000/api";
+export const AUTH_EXPIRED_EVENT = "synthlab:auth-expired";
+export const COOKIE_AUTH_TOKEN = "cookie-session";
+
+let csrfToken: string | null = null;
 
 export class ApiError extends Error {
   constructor(
@@ -86,7 +90,12 @@ async function createApiError(response: Response): Promise<ApiError> {
   }
 
   try {
-    const payload: unknown = await response.json();
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch {
+      throw new ApiError("The server returned an unexpected response. Please try again.", response.status, "INVALID_RESPONSE");
+    }
     const validationMessage = response.status < 500
       ? extractValidationMessage(payload)
       : null;
@@ -94,6 +103,33 @@ async function createApiError(response: Response): Promise<ApiError> {
   } catch {
     return new ApiError(fallback, response.status, "HTTP_ERROR");
   }
+}
+
+async function ensureCsrfToken(): Promise<string> {
+  if (csrfToken) return csrfToken;
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}/auth/csrf/`, { credentials: "include" });
+  } catch {
+    throw new ApiError(
+      "Unable to connect to SynthLab. Check your internet or server connection and try again.",
+      0,
+      "NETWORK_ERROR"
+    );
+  }
+  if (!response.ok) throw await createApiError(response);
+
+  const payload: unknown = await response.json();
+  if (
+    !payload ||
+    typeof payload !== "object" ||
+    typeof (payload as Record<string, unknown>).csrf_token !== "string"
+  ) {
+    throw new ApiError("The server returned an unexpected response. Please try again.", response.status, "INVALID_RESPONSE");
+  }
+  csrfToken = (payload as { csrf_token: string }).csrf_token;
+  return csrfToken;
 }
 
 async function request<T>(
@@ -106,8 +142,13 @@ async function request<T>(
     ...(isFormData ? {} : { "Content-Type": "application/json" }),
     ...(options.headers as Record<string, string> | undefined),
   };
-  if (token) {
+  const isCookieAuth = token === COOKIE_AUTH_TOKEN;
+  if (token && !isCookieAuth) {
     headers.Authorization = `Token ${token}`;
+  }
+  const method = (options.method ?? "GET").toUpperCase();
+  if ((!token || isCookieAuth) && !["GET", "HEAD", "OPTIONS", "TRACE"].includes(method)) {
+    headers["X-CSRFToken"] = await ensureCsrfToken();
   }
 
   let response: Response;
@@ -115,6 +156,7 @@ async function request<T>(
     response = await fetch(`${API_BASE}${path}`, {
       ...options,
       headers,
+      credentials: "include",
     });
   } catch {
     throw new ApiError(
@@ -125,6 +167,9 @@ async function request<T>(
   }
 
   if (!response.ok) {
+    if (response.status === 401 && token && typeof window !== "undefined") {
+      window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
+    }
     throw await createApiError(response);
   }
 
@@ -147,8 +192,8 @@ export async function login(
   identifier: string,
   password: string,
   rememberMe = true
-): Promise<{ token: string; user: UserProfile }> {
-  return request<{ token: string; user: UserProfile }>("/auth/login/", null, {
+): Promise<{ expires_at: string; user: UserProfile }> {
+  return request<{ expires_at: string; user: UserProfile }>("/auth/login/", null, {
     method: "POST",
     body: JSON.stringify({ identifier, password, remember_me: rememberMe }),
   });
@@ -161,8 +206,8 @@ export async function registerUser(payload: {
   password: string;
   confirm_password: string;
   terms_accepted: boolean;
-}): Promise<{ token: string; user: UserProfile }> {
-  return request<{ token: string; user: UserProfile }>("/auth/register/", null, {
+}): Promise<{ expires_at: string; user: UserProfile }> {
+  return request<{ expires_at: string; user: UserProfile }>("/auth/register/", null, {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -170,11 +215,26 @@ export async function registerUser(payload: {
 
 export function changePassword(
   token: string,
-  payload: { current_password: string; new_password: string; confirm_password: string }
-): Promise<{ detail: string; token: string }> {
-  return request<{ detail: string; token: string }>("/auth/change-password/", token, {
+  payload: {
+    current_password: string;
+    new_password: string;
+    confirm_password: string;
+    remember_me: boolean;
+  }
+): Promise<{ detail: string; expires_at: string }> {
+  return request<{ detail: string; expires_at: string }>("/auth/change-password/", token, {
     method: "POST",
     body: JSON.stringify(payload),
+  });
+}
+
+export function refreshAuthToken(
+  token: string,
+  rememberMe: boolean
+): Promise<{ expires_at: string }> {
+  return request<{ expires_at: string }>("/auth/refresh/", token, {
+    method: "POST",
+    body: JSON.stringify({ remember_me: rememberMe }),
   });
 }
 
@@ -326,8 +386,11 @@ export function previewJob(token: string, jobId: string, limit = 10): Promise<Jo
 async function downloadBinary(token: string, path: string, filename: string): Promise<void> {
   let response: Response;
   try {
+    const headers: Record<string, string> = {};
+    if (token !== COOKIE_AUTH_TOKEN) headers.Authorization = `Token ${token}`;
     response = await fetch(`${API_BASE}${path}`, {
-      headers: { Authorization: `Token ${token}` },
+      headers,
+      credentials: "include",
     });
   } catch {
     throw new ApiError(
@@ -337,6 +400,9 @@ async function downloadBinary(token: string, path: string, filename: string): Pr
     );
   }
   if (!response.ok) {
+    if (response.status === 401 && typeof window !== "undefined") {
+      window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
+    }
     throw await createApiError(response);
   }
   const blob = await response.blob();

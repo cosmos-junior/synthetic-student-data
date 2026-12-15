@@ -1,6 +1,7 @@
 """DRF serializers for auth, workspaces, datasets, experiments, and evaluations."""
 
 from django.contrib.auth import authenticate, get_user_model
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
 
@@ -14,14 +15,27 @@ from .models import (
 )
 
 User = get_user_model()
+ACCOUNT_DETAILS_UNAVAILABLE = "The supplied account details could not be used."
+
+
+def validate_password_for_user(password: str, user) -> None:
+    try:
+        validate_password(password, user=user)
+    except DjangoValidationError as exc:
+        raise serializers.ValidationError({"password": exc.messages}) from exc
 
 
 class RegisterSerializer(serializers.ModelSerializer):
     """Registers a new researcher account with full name, unique email, and password confirmation."""
 
     full_name = serializers.CharField(max_length=150, required=False, allow_blank=True, write_only=True)
+    username = serializers.CharField(
+        min_length=3,
+        max_length=User._meta.get_field("username").max_length,
+        validators=User._meta.get_field("username").validators,
+    )
     email = serializers.EmailField(required=True)
-    password = serializers.CharField(write_only=True, min_length=8)
+    password = serializers.CharField(write_only=True, min_length=12)
     confirm_password = serializers.CharField(write_only=True)
     terms_accepted = serializers.BooleanField(write_only=True)
 
@@ -30,20 +44,20 @@ class RegisterSerializer(serializers.ModelSerializer):
         fields = ["id", "full_name", "username", "email", "password", "confirm_password", "terms_accepted"]
 
     def validate_email(self, value: str) -> str:
-        normalized = value.strip().lower()
-        if User.objects.filter(email__iexact=normalized).exists():
-            raise serializers.ValidationError("An account with this email address already exists.")
-        return normalized
-
-    def validate_password(self, value: str) -> str:
-        validate_password(value)
-        return value
+        return value.strip().lower()
 
     def validate(self, attrs: dict) -> dict:
+        if (
+            User.objects.filter(username__iexact=attrs["username"]).exists()
+            or User.objects.filter(email__iexact=attrs["email"]).exists()
+        ):
+            raise serializers.ValidationError(ACCOUNT_DETAILS_UNAVAILABLE)
         if attrs.get("password") != attrs.get("confirm_password"):
             raise serializers.ValidationError({"confirm_password": "Passwords do not match."})
         if not attrs.get("terms_accepted"):
             raise serializers.ValidationError({"terms_accepted": "You must accept the terms and privacy notice."})
+        candidate = User(username=attrs["username"], email=attrs["email"])
+        validate_password_for_user(attrs["password"], candidate)
         return attrs
 
     def create(self, validated_data: dict):
@@ -75,7 +89,7 @@ class LoginSerializer(serializers.Serializer):
         ident = (attrs.get("identifier") or attrs.get("username") or "").strip()
         password = attrs.get("password", "")
         if not ident or not password:
-            raise serializers.ValidationError("Username/email and password are required.")
+            raise serializers.ValidationError("Invalid username/email or password.")
 
         lookup_username = ident
         if "@" in ident:
@@ -84,18 +98,17 @@ class LoginSerializer(serializers.Serializer):
                 lookup_username = matched.username
 
         user = authenticate(username=lookup_username, password=password)
-        if not user:
+        if not user or not user.is_active:
             raise serializers.ValidationError("Invalid username/email or password.")
-        if not user.is_active:
-            raise serializers.ValidationError("This account is inactive.")
         attrs["user"] = user
         return attrs
 
 
 class ChangePasswordSerializer(serializers.Serializer):
     current_password = serializers.CharField(write_only=True)
-    new_password = serializers.CharField(write_only=True, min_length=8)
+    new_password = serializers.CharField(write_only=True, min_length=12)
     confirm_password = serializers.CharField(write_only=True)
+    remember_me = serializers.BooleanField(required=False, default=True, write_only=True)
 
     def validate(self, attrs: dict) -> dict:
         user = self.context["request"].user
@@ -103,8 +116,12 @@ class ChangePasswordSerializer(serializers.Serializer):
             raise serializers.ValidationError({"current_password": "Current password is incorrect."})
         if attrs["new_password"] != attrs["confirm_password"]:
             raise serializers.ValidationError({"confirm_password": "New passwords do not match."})
-        validate_password(attrs["new_password"], user=user)
+        validate_password_for_user(attrs["new_password"], user)
         return attrs
+
+
+class RefreshTokenSerializer(serializers.Serializer):
+    remember_me = serializers.BooleanField(required=False, default=True)
 
 
 class UserProfileSerializer(serializers.ModelSerializer):
