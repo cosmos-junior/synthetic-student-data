@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RotateCcw, Trash2, XCircle } from "lucide-react";
-import { cancelJob, deleteJob, listJobs, rerunJob } from "../api";
+import { cancelJob, deleteJob, listJobs, listMlUtilityEvaluations, rerunJob } from "../api";
+import { ExperimentComparisonPanel } from "../components/experiments/ExperimentComparisonPanel";
 
 export function ExperimentsPage({ token }: { token: string }) {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -16,6 +17,38 @@ export function ExperimentsPage({ token }: { token: string }) {
         ["pending", "queued", "profiling", "training", "sampling", "validating", "evaluating"].includes(j.status)
       );
       return hasActive ? 3000 : false;
+    },
+  });
+
+  const completedJobs = useMemo(
+    () => jobs.filter((job) => job.status === "completed"),
+    [jobs]
+  );
+  const compared = useMemo(
+    () => completedJobs.filter((job) => selectedIds.includes(job.id)),
+    [completedJobs, selectedIds]
+  );
+  const comparedIds = useMemo(
+    () => new Set(compared.map((job) => job.id)),
+    [compared]
+  );
+  const {
+    data: utilityEvaluations = [],
+    isLoading: utilityLoading,
+    error: utilityError,
+  } = useQuery({
+    queryKey: ["ml-utility-evals", "experiment-comparison"],
+    queryFn: () => listMlUtilityEvaluations(token),
+    enabled: compared.length >= 2,
+    refetchInterval: (query) => {
+      const results = query.state.data ?? [];
+      return results.some(
+        (evaluation) =>
+          comparedIds.has(evaluation.generation_job) &&
+          (evaluation.status === "pending" || evaluation.status === "running")
+      )
+        ? 3000
+        : false;
     },
   });
 
@@ -41,18 +74,17 @@ export function ExperimentsPage({ token }: { token: string }) {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
       void queryClient.invalidateQueries({ queryKey: ["evaluations"] });
+      void queryClient.invalidateQueries({ queryKey: ["ml-utility-evals"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard-summary"] });
     },
   });
-
-  const compared = jobs.filter((j) => selectedIds.includes(j.id));
 
   return (
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-bold text-slate-900">Experiment Tracking</h1>
         <p className="text-sm text-slate-500">
-          Inspect past generation runs, compare configurations and metrics side-by-side, or re-run experiments.
+          Inspect past generation runs, compare completed experiments in detail, or re-run experiments.
         </p>
       </div>
 
@@ -75,13 +107,13 @@ export function ExperimentsPage({ token }: { token: string }) {
             <tbody className="divide-y divide-slate-100">
               {isLoading ? (
                 <tr>
-                  <td colSpan={8} className="px-4 py-6 text-slate-500">
+                  <td colSpan={9} className="px-4 py-6 text-slate-500">
                     Loading experiments...
                   </td>
                 </tr>
               ) : jobs.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="px-4 py-6 text-slate-500">
+                  <td colSpan={9} className="px-4 py-6 text-slate-500">
                     No experiments recorded yet.
                   </td>
                 </tr>
@@ -90,14 +122,21 @@ export function ExperimentsPage({ token }: { token: string }) {
                   <tr key={job.id} className="hover:bg-slate-50">
                     <td className="px-3 py-2.5">
                       <input
+                        aria-label={`Select experiment ${job.model_type_display} ${job.id.slice(0, 8)}`}
+                        disabled={job.status !== "completed"}
                         type="checkbox"
                         checked={selectedIds.includes(job.id)}
                         onChange={(e) =>
                           setSelectedIds((prev) =>
-                            e.target.checked ? [...prev, job.id] : prev.filter((x) => x !== job.id)
+                            e.target.checked
+                              ? [...new Set([...prev, job.id])]
+                              : prev.filter((x) => x !== job.id)
                           )
                         }
                       />
+                      {job.status !== "completed" && (
+                        <span className="ml-1 text-[10px] text-slate-400">Completed only</span>
+                      )}
                     </td>
                     <td className="px-3 py-2.5 font-semibold text-slate-900">{job.model_type_display}</td>
                     <td className="px-3 py-2.5 text-slate-600">{job.dataset_name}</td>
@@ -151,45 +190,17 @@ export function ExperimentsPage({ token }: { token: string }) {
         </div>
       </section>
 
-      {compared.length > 0 && (
-        <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-3">
-          <h2 className="text-base font-semibold text-slate-900">Side-by-Side Experiment Comparison</h2>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
-            {compared.map((j) => (
-              <div key={j.id} className="border border-slate-200 rounded-lg p-4 space-y-1.5">
-                <div className="font-bold text-sm">{j.model_type_display}</div>
-                <div className="text-slate-500">ID: {j.id.slice(0, 8)}… · SDV {j.sdv_version || "N/A"}</div>
-                <div>Dataset: {j.dataset_name} · v{j.metadata_version}</div>
-                <div>Rows: {j.training_row_count} → {j.num_rows} · Seed: {j.random_seed}</div>
-                <div>Quality: {j.evaluation_json?.fidelity?.quality_overall ?? "—"}</div>
-                <div>DCR Protection: {String(j.evaluation_json?.privacy?.dcr_baseline_protection ?? "—")}</div>
-                <div>Privacy Label: {String(j.evaluation_json?.privacy?.privacy_risk_label ?? "—")}</div>
-                <div>Formal DP: {(j.evaluation_json?.privacy as Record<string, unknown> | undefined)?.is_formal_differential_privacy === false ? "No (empirical only)" : "—"}</div>
-                <div>
-                  DisclosureProtection columns:{" "}
-                  {JSON.stringify(j.evaluation_json?.privacy?.disclosure_protection_columns ?? { quasi_identifiers: [], sensitive_attributes: [] })}
-                </div>
-                <div className="text-slate-400">Fidelity eval: {j.fidelity_eval_version || "N/A"} · Privacy eval: {j.privacy_eval_version || "N/A"}</div>
-                <details className="pt-2">
-                  <summary className="cursor-pointer font-semibold text-slate-700">Saved configuration snapshot</summary>
-                  <pre className="mt-2 overflow-x-auto whitespace-pre-wrap rounded bg-slate-50 p-2 text-[10px]">
-                    {JSON.stringify(
-                      {
-                        privacy: j.privacy_config_snapshot ?? {},
-                        preprocessing: j.preprocessing_config_snapshot ?? {},
-                        column_overrides: j.column_overrides_snapshot ?? {},
-                        applied_preprocessing: j.preprocessing_decisions ?? {},
-                      },
-                      null,
-                      2
-                    )}
-                  </pre>
-                </details>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
+      <section className="rounded-xl border border-slate-200 bg-white p-5">
+        <ExperimentComparisonPanel
+          experiments={compared}
+          utilityEvaluations={utilityEvaluations}
+          utilityLoading={utilityLoading}
+          utilityError={utilityError}
+          onRemoveExperiment={(id) =>
+            setSelectedIds((previous) => previous.filter((selectedId) => selectedId !== id))
+          }
+        />
+      </section>
     </div>
   );
 }
