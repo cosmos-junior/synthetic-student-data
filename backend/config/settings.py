@@ -3,7 +3,7 @@
 import os
 import sys
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 from django.core.exceptions import ImproperlyConfigured
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -12,10 +12,32 @@ PROJECT_ROOT = BASE_DIR.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+# Neon writes connection variables to .env.local. Django does not load dotenv
+# files itself, so load only values that are not already set in the process.
+ENV_LOCAL_PATH = PROJECT_ROOT / ".env.local"
+if not os.environ.get("NEON_SKIP_ENV_LOCAL_LOAD", "").strip() and ENV_LOCAL_PATH.is_file():
+    for line in ENV_LOCAL_PATH.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip("\"").strip("'")
+        if key:
+            os.environ.setdefault(key, value)
+
 DEPLOYMENT_ENV = os.environ.get("DJANGO_ENV", "development").strip().lower()
 if DEPLOYMENT_ENV not in {"development", "test", "production"}:
     raise ImproperlyConfigured("DJANGO_ENV must be development, test, or production.")
 IS_PRODUCTION = DEPLOYMENT_ENV == "production"
+IS_TEST = DEPLOYMENT_ENV == "test" or (
+    not IS_PRODUCTION and len(sys.argv) > 1 and sys.argv[1] == "test"
+)
+_TRUTHY_ENV_VALUES = {"1", "true", "yes", "on"}
+USE_NEON_DATABASE = (
+    os.environ.get("USE_NEON_DATABASE", "false").strip().lower() in _TRUTHY_ENV_VALUES
+)
+IS_DEVELOPMENT_NEON = DEPLOYMENT_ENV == "development" and not IS_TEST and USE_NEON_DATABASE
 DEBUG = not IS_PRODUCTION and os.environ.get("DJANGO_DEBUG", "true").lower() == "true"
 
 _DEFAULT_DEV_SECRET = "dev-only-insecure-key-change-in-production"
@@ -89,24 +111,146 @@ TEMPLATES = [
 WSGI_APPLICATION = "config.wsgi.application"
 ASGI_APPLICATION = "config.asgi.application"
 
-if os.environ.get("POSTGRES_DB"):
-    DATABASES = {
-        "default": {
-            "ENGINE": "django.db.backends.postgresql",
-            "NAME": os.environ["POSTGRES_DB"],
-            "USER": os.environ.get("POSTGRES_USER", "postgres"),
-            "PASSWORD": os.environ.get("POSTGRES_PASSWORD", ""),
-            "HOST": os.environ.get("POSTGRES_HOST", "localhost"),
-            "PORT": os.environ.get("POSTGRES_PORT", "5432"),
-        }
+def _parse_postgres_url(url_value: str, env_var: str = "DATABASE_URL") -> dict:
+    """Parse and validate a PostgreSQL connection URL without exposing credentials."""
+    try:
+        parsed = urlparse(url_value)
+        scheme = (parsed.scheme or "").strip().lower()
+        if scheme not in {"postgres", "postgresql"}:
+            raise ValueError("Unsupported URL scheme.")
+        db_name = unquote(parsed.path.lstrip("/"))
+        user = unquote(parsed.username or "")
+        password = unquote(parsed.password or "")
+        host = parsed.hostname or ""
+        port = parsed.port or 5432
+        sslmode = parse_qs(parsed.query).get("sslmode", ["require"])[0].strip().lower()
+    except (TypeError, ValueError) as exc:
+        raise ImproperlyConfigured(
+            f"{env_var} must be a valid PostgreSQL connection URL."
+        ) from exc
+
+    if not all((db_name, user, password, host)):
+        raise ImproperlyConfigured(
+            f"{env_var} must include database, user, password, and host."
+        )
+    if not 1 <= port <= 65535:
+        raise ImproperlyConfigured(
+            "PostgreSQL port must be an integer between 1 and 65535."
+        )
+    if sslmode not in {"require", "verify-ca", "verify-full"}:
+        raise ImproperlyConfigured(
+            f"PostgreSQL SSL mode in {env_var} must require TLS: use require, verify-ca, or verify-full."
+        )
+    return {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": db_name,
+        "USER": user,
+        "PASSWORD": password,
+        "HOST": host,
+        "PORT": port,
+        "CONN_MAX_AGE": 0,
+        "OPTIONS": {"sslmode": sslmode},
     }
-else:
-    DATABASES = {
-        "default": {
-            "ENGINE": "django.db.backends.sqlite3",
-            "NAME": BASE_DIR / "db.sqlite3",
-        }
+
+
+def _build_split_postgres_config() -> dict:
+    """Build and validate PostgreSQL configuration from split environment variables."""
+    required_postgres_vars = (
+        "POSTGRES_DB",
+        "POSTGRES_USER",
+        "POSTGRES_PASSWORD",
+        "POSTGRES_HOST",
+        "POSTGRES_PORT",
+        "POSTGRES_SSLMODE",
+    )
+    missing_postgres_vars = [
+        name for name in required_postgres_vars if not os.environ.get(name, "").strip()
+    ]
+    if missing_postgres_vars:
+        raise ImproperlyConfigured(
+            "Production requires PostgreSQL settings: "
+            + ", ".join(missing_postgres_vars)
+            + ". Obtain connection values from the Neon or Supabase dashboard."
+        )
+
+    postgres_db = os.environ["POSTGRES_DB"].strip()
+    postgres_user = os.environ["POSTGRES_USER"].strip()
+    postgres_password = os.environ["POSTGRES_PASSWORD"]
+    postgres_host = os.environ["POSTGRES_HOST"].strip()
+    postgres_port = os.environ["POSTGRES_PORT"].strip()
+    try:
+        postgres_port_number = int(postgres_port)
+    except ValueError as exc:
+        raise ImproperlyConfigured(
+            "POSTGRES_PORT must be an integer between 1 and 65535."
+        ) from exc
+    postgres_sslmode = os.environ["POSTGRES_SSLMODE"].strip().lower()
+
+    if not 1 <= postgres_port_number <= 65535:
+        raise ImproperlyConfigured(
+            "POSTGRES_PORT must be an integer between 1 and 65535."
+        )
+    if postgres_sslmode not in {"require", "verify-ca", "verify-full"}:
+        raise ImproperlyConfigured(
+            "Production POSTGRES_SSLMODE must require TLS: use require, "
+            "verify-ca, or verify-full."
+        )
+    return {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": postgres_db,
+        "USER": postgres_user,
+        "PASSWORD": postgres_password,
+        "HOST": postgres_host,
+        "PORT": postgres_port_number,
+        "CONN_MAX_AGE": 0,
+        "OPTIONS": {"sslmode": postgres_sslmode},
     }
+
+
+def _resolve_databases() -> dict:
+    """Resolve SQLite or PostgreSQL database settings with fail-closed validation."""
+    if IS_TEST or not (IS_PRODUCTION or IS_DEVELOPMENT_NEON):
+        return {
+            "default": {
+                "ENGINE": "django.db.backends.sqlite3",
+                "NAME": BASE_DIR / "db.sqlite3",
+            }
+        }
+
+    database_url = os.environ.get("DATABASE_URL", "").strip()
+    unpooled_url = os.environ.get("DATABASE_URL_UNPOOLED", "").strip()
+    split_postgres_configured = all(
+        os.environ.get(name, "").strip()
+        for name in (
+            "POSTGRES_DB",
+            "POSTGRES_USER",
+            "POSTGRES_PASSWORD",
+            "POSTGRES_HOST",
+            "POSTGRES_PORT",
+            "POSTGRES_SSLMODE",
+        )
+    )
+
+    if IS_DEVELOPMENT_NEON:
+        if not database_url:
+            raise ImproperlyConfigured(
+                "Development Neon mode (USE_NEON_DATABASE=true) requires a valid PostgreSQL DATABASE_URL."
+            )
+        databases = {"default": _parse_postgres_url(database_url, "DATABASE_URL")}
+    elif database_url and not split_postgres_configured:
+        databases = {"default": _parse_postgres_url(database_url, "DATABASE_URL")}
+    else:
+        databases = {"default": _build_split_postgres_config()}
+
+    # Use Neon's pooled URL as 'default' for runtime traffic while keeping the
+    # unpooled endpoint available via the 'direct' alias for direct DB ops/migrations.
+    if unpooled_url:
+        databases["direct"] = _parse_postgres_url(unpooled_url, "DATABASE_URL_UNPOOLED")
+
+    return databases
+
+
+DATABASES = _resolve_databases()
 
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
